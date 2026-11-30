@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "session-reader"
+version = "0.1.0"
+description = "Read-only local agent transcript discovery, normalization, and Markdown rendering for Codex, Claude Code, and Paseo."
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [
+    {name = "Ferryyer"},
+]
+keywords = [
+    "codex",
+    "claude-code",
+    "paseo",
+    "transcript",
+    "session-reader",
+    "cli",
+    "agent-skill",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Utilities",
+]
+dependencies = []
+
+[project.scripts]
+session-reader = "session_reader.read_sessions:main"
+session-export = "session_reader.export_all:main"
+session-render = "session_reader.render_markdown:main"
+session-clean = "session_reader.remove_defensive:main"
+
+[tool.setuptools]
+packages = ["session_reader"]
+package-dir = {"session_reader" = "scripts"}
