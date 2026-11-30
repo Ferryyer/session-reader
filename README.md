@@ -1,8 +1,12 @@
 # session-reader
 
+[![skills.sh](https://skills.sh/b/Ferryyer/session-reader?style=flat-square)](https://skills.sh/Ferryyer/session-reader)
+
 Read-only local agent transcript discovery, normalization, and traceable Markdown rendering for **Codex**, **Claude Code** (including subagents), and **Paseo** — built on Python 3.9+ with **zero third-party runtime dependencies**.
 
-Works both as a standalone CLI toolkit (`session-reader`, `session-export`, `session-render`, `session-clean`) and directly as a Codex / Agent skill (`SKILL.md` + `scripts/`).
+> **中文简介**：零第三方依赖的 Python 3.9+ 本地智能体会话只读提取工具与 Agent Skill，支持完整扫描 **Codex**（含未归档与写入中会话）、**Claude Code**（含子代理）及 **Paseo** 本地日志，输出带精确字节/行号溯源的 `events.jsonl`、`01-expanded.md` 以及仅剔除空洞防御性措辞的 `02-no-defensive.md` 全文。
+
+Works both as a standalone CLI toolkit (`session-reader`, `session-export`, `session-render`, `session-clean`) and directly as an open Agent Skill (`SKILL.md` + `scripts/`).
 
 ---
 
@@ -47,12 +51,17 @@ This registers four CLI commands:
 | `session-render` | `python3 scripts/render_markdown.py` | Render normalized `events.jsonl` to traceable Markdown (`01-expanded.md`) |
 | `session-clean` | `python3 scripts/remove_defensive.py` | Apply verified local edits to assistant prose (`02-no-defensive.md`) |
 
-### 2. Install as a Codex / Agent Skill
+### 2. Install as an Agent Skill (Claude Code / Codex / Cursor / Antigravity)
 
-No `pip install` is required to use `session-reader` as an Agent skill—the scripts run directly with `python3`:
+Install across 75+ coding agents with one command:
 
 ```bash
-# Codex skills directory
+npx skills add Ferryyer/session-reader
+```
+
+Or copy manually without `pip install` (the scripts run directly with `python3`):
+
+```bash
 cp -R session-reader ~/.codex/skills/session-reader
 ```
 

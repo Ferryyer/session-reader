@@ -1,0 +1,40 @@
+# 来源解析细则与输出契约
+
+本文件供排查特定客户端日志结构、去重行为或下游接入 `events.jsonl` 时按需查阅。
+
+## 来源解析细则
+
+- **Codex（`CODEX_HOME`，默认 `~/.codex`）**
+  - 同时扫描 `sessions/`（活跃/未归档）与 `archived_sessions/` 下的 JSONL，并以 `?mode=ro` 只读查询 `state_*.sqlite` 补充会话标题。
+  - 仅提取 `response_item` 中的用户/助手消息及工具调用/结果；跳过镜像 `event_msg`、系统/开发者消息及 `reasoning` 块以避免重复。
+  - 仅包含旧式 `event_msg` 的历史文件可能无可提取事件，属于格式边界，不能据此推断该时段没有工作记录。
+- **Claude Code（`CLAUDE_CONFIG_DIR`，默认 `~/.claude`）**
+  - 扫描 `projects/**/*.jsonl`（含 `subagents/*.jsonl` 子代理记录）。
+  - 提取 `user` / `assistant` 文本与 `tool_use` / `tool_result`，跳过 `thinking`、`redacted_thinking` 及 API 请求副本。
+  - `user` 记录内嵌的 `tool_result` 会被准确归类为 `tool_result` 而非 `user_input`；子代理保留独立的 `session_id`（transcript ID）并通过 `native_session_id` 关联父会话。
+- **Paseo（`PASEO_HOME`，默认 `~/.paseo`）**
+  - 扫描 `agents/*.json`，通过 `provider` / `sessionId` / `nativeHandle` 关联原生 Codex 或 Claude JSONL 日志，补充 `agent_id`、`title`、`cwd`。
+  - `--source all` 时按底层原生日志路径自动去重，同时保留 Paseo 元数据关联；若原生日志已丢失则明确标记 `missing_transcript`，绝不用元数据冒充正文。暂不解析桌面端 IndexedDB 缓存。
+- **Multica（远端保留契约）**
+  - 当前版本不含远端连接器，绝不自动搜寻或使用凭据。需要接入时须先确认实际部署地址与既有授权入口（服务端 `chat_message` 存对话，`task_message` 含 `type`/`tool`/`content`/`input`/`output`）；未实际连接前一律标记 `not_configured`。
+
+## 输出契约与字段定义
+
+`events.jsonl` 每行均为独立的 UTF-8 JSON 对象（`schema_version: 1`）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `schema_version` | 固定为整数 `1` |
+| `event_id` | 基于 `provider`、`session_id`、记录行号/ID、块序号、`kind`、`timestamp` 与 `data` 计算的确定性 SHA-256 十六进制摘要，可供下游幂等去重 |
+| `provider` | `"codex"` 或 `"claude"` |
+| `session_id` | 归一化会话/子代理标识（Codex 为 UUID，Claude/子代理为文件 stem） |
+| `native_session_id` | 原生 `sessionId`（用于将 Claude 子代理回链至主会话） |
+| `timestamp` | 原始事件 ISO-8601 时间戳 |
+| `kind` | `"user_input"` \| `"assistant_output"` \| `"tool_call"` \| `"tool_result"` |
+| `data` | 归一化载荷：消息含 `text` 与 `attachments`（仅保留路径/非 `data:` URL 引用，省略二进制并标 `binary_omitted: true`）；工具调用含 `name`、`call_id`、`input`；工具返回含 `call_id`（未知时保持 `null`，不臆造配对）与 `output` |
+| `paseo` | 关联的 Paseo 元数据对象（无关联时为 `null`） |
+| `provenance` | 精确溯源信息：`path`、`line`、`byte_start`、`byte_end`、`snapshot_size_bytes`、`record_id`、`block_index`、`archived` |
+
+### 边界保证
+- **快照边界**：按发现文件时的字节长度截断读取；正在追加的尾行若未闭合则延后并报告 `incomplete_tail`，损坏 JSON 行记录警告而不中断整批导出。
+- **非增量游标**：当前每次按请求范围重扫源文件，不维护跨次可变游标；原日志若被外部重写应重新导出核验。

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Session Reader"
+  short_description: "Export local Codex, Claude Code & Paseo transcripts"
+  default_prompt: "Use $session-reader to export my local agent transcripts into a new directory and render clean traceable Markdown."
