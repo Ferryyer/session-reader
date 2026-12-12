@@ -64,7 +64,8 @@ pip install -e .
 
 To install from a [release](https://github.com/Ferryyer/session-reader/releases) wheel,
 run the following in the directory containing the downloaded file. Replace the version
-if needed. / 也可在下载目录中直接安装对应版本的 wheel，无需下载运行时依赖。
+if needed. Verify the downloaded file against the same release's `SHA256SUMS` first.
+安装前请用同一版本附带的 `SHA256SUMS` 核对摘要。安装 wheel 无需下载运行时依赖。
 
 ```sh
 python3 -m pip install --no-index --no-deps ./session_reader-0.2.0-py3-none-any.whl
@@ -184,6 +185,23 @@ python3 -m unittest discover -s scripts -p 'test_*.py' -v
 ```
 
 All tests use isolated temporary directories and never read or write real `~/.codex`, `~/.claude`, or `~/.paseo` data.
+
+### Build release files / 构建发行包
+
+From a checkout with Python 3.12 and Git, build the **current commit** in a temporary
+directory. This excludes local edits and untracked files. The build clears system
+user and group information from tar headers, builds the wheel from that source
+archive, and writes both files and `SHA256SUMS` to `dist/`. Existing files are
+preserved. These tools are only needed for packaging.
+
+```sh
+python -m pip install "build>=1.6.1" twine
+python .github/ci/build_release.py
+python -m twine check --strict "dist/*.whl" "dist/*.tar.gz"
+```
+
+发行构建只读取当前 Git 提交，不包含未提交的修改或临时脚本。源码包移除本机归属信息，
+再从源码包构建 wheel 并生成校验清单。以上命令不会上传文件。
 
 ## License
 
