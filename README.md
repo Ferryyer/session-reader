@@ -62,6 +62,14 @@ cd session-reader
 pip install -e .
 ```
 
+To install from a [release](https://github.com/Ferryyer/session-reader/releases) wheel,
+run the following in the directory containing the downloaded file. Replace the version
+if needed. / 也可在下载目录中直接安装对应版本的 wheel，无需下载运行时依赖。
+
+```sh
+python3 -m pip install --no-index --no-deps ./session_reader-0.2.0-py3-none-any.whl
+```
+
 This registers four CLI commands:
 
 | Command | Script equivalent | Purpose |
