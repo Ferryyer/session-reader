@@ -45,7 +45,7 @@ selected/
 ## Privacy & Safety Guarantees
 
 - **Strictly read-only on source data**: Never modifies source transcripts, SQLite databases (opened with `?mode=ro`), or application directories. Historical commands and tool calls are treated purely as data and never executed.
-- **Output isolation & strict permissions**: Refuses to write inside any source directory (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `PASEO_HOME`). Refuses to overwrite existing files or export directories (`O_EXCL` / `mkdir(..., exist_ok=False)`). Creates output directories with `0700` and files with `0600` permissions.
+- **Output isolation & strict permissions**: Refuses to write inside the configured source directories (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `PASEO_HOME`) or replace an existing output. Export directories use `0700` and files use `0600` on POSIX. The standalone Markdown commands stage their output beside the destination and publish it only after rendering succeeds. Use a filesystem that supports hard links on POSIX.
 - **Snapshot-bounded reads**: Reads only up to each file's discovered `size_bytes` boundary; incomplete trailing lines from active sessions are safely deferred and reported as `incomplete_tail` without crashing or reading partial JSON.
 - **Private & binary filtering**: Excludes `thinking`, `redacted_thinking`, and `reasoning` blocks. Omits binary image/audio payloads (`binary_omitted: true`) while preserving non-`data:` references (`path`, `file_id`, `mime_type`, `url`).
 - **Optional display masking**: Pass `--mask-contact` to `session-render` or `session-export` to mask email addresses and short device-code patterns (`XXXX-XXXXX`) in the rendered Markdown copy.

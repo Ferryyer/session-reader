@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Render normalized session-reader JSONL as a traceable Markdown transcript."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from zoneinfo import ZoneInfo
 
 LOCALE = {
@@ -165,6 +167,35 @@ def render(events, input_path, mask_contact=False, tz_name=None, lang="zh"):
     return "\n".join(iter_render(events, input_path, mask_contact, len(events), tz_name=tz_name, lang=lang))
 
 
+@contextmanager
+def markdown_output(path):
+    """Stage a private file and publish it only if the destination is still free."""
+    path = path.expanduser()
+    resolved = path.resolve()
+    for key, default in (("CODEX_HOME", "~/.codex"), ("CLAUDE_CONFIG_DIR", "~/.claude"),
+                         ("PASEO_HOME", "~/.paseo")):
+        home = Path(os.environ.get(key, default)).expanduser().resolve()
+        if resolved == home or home in resolved.parents:
+            raise ValueError("output must be outside source directories")
+    if os.path.lexists(path):
+        raise FileExistsError(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    staged = tempfile.NamedTemporaryFile(
+        dir=path.parent, prefix=".session-", suffix=".partial",
+        mode="w", encoding="utf-8", delete=False,
+    )
+    try:
+        with staged:
+            yield staged
+        # POSIX rename can replace a concurrent writer. A hard link never does.
+        if os.name == "nt":
+            os.rename(staged.name, path)
+        else:
+            os.link(staged.name, path)
+    finally:
+        Path(staged.name).unlink(missing_ok=True)
+
+
 def main():
     """CLI entry point for rendering normalized JSONL events to Markdown."""
     parser = argparse.ArgumentParser(
@@ -199,13 +230,8 @@ def main():
         resolve_tz(args.tz)
         with args.input.open(encoding="utf-8") as stream:
             count = sum(1 for line in stream if line.strip())
-        args.output.parent.mkdir(parents=True, exist_ok=True)
         characters = 0
-        with args.input.open(encoding="utf-8") as source, os.fdopen(
-            os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
-            "w",
-            encoding="utf-8",
-        ) as stream:
+        with args.input.open(encoding="utf-8") as source, markdown_output(args.output) as stream:
             events = (json.loads(line) for line in source if line.strip())
             for chunk in iter_render(events, args.input, args.mask_contact, count, tz_name=args.tz, lang=args.lang):
                 stream.write(chunk + "\n")
