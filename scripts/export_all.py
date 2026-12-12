@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Export all local sessions, including unarchived sessions, without summarizing."""
+"""Export all or selected local sessions as JSONL and traceable Markdown."""
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 from datetime import datetime, timezone
 import json
 import os
@@ -17,53 +18,92 @@ except ImportError:
     import render_markdown as markdown
 
 
-def export(root, homes, mask_contact=False, tz_name=None, lang="zh"):
-    """Discover all local sessions and export normalized JSONL + expanded Markdown."""
+def select_inventory(inventory, source, sessions):
+    """Restrict both extracted events and the index saved alongside them."""
+    if source == "all" and not sessions:
+        return inventory
+    selection = argparse.Namespace(source=source, session=set(sessions))
+    providers = {"multica"}
+    for key in ("sessions", "missing"):
+        selected = []
+        for item in inventory[key]:
+            if not reader.selected(item, selection):
+                continue
+            links = item["paseo"]
+            if sessions and item["session_id"] not in selection.session:
+                links = [link for link in links if link["agent_id"] in selection.session]
+            if links:
+                providers.add("paseo")
+            providers.add(item["provider"])
+            selected.append({**item, "paseo": links})
+        inventory[key] = selected
+    inventory["sources"] = {k: v for k, v in inventory["sources"].items() if k in providers}
+    # Discovery failures may not have a session ID. Keep counts without saving
+    # paths from unrelated sessions or malformed agent files.
+    counts = Counter(issue["status"] for issue in inventory["issues"])
+    inventory["issues"] = [{"status": status, "count": n} for status, n in counts.items()]
+    return inventory
+
+
+def new_file(path):
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                     "w", encoding="utf-8")
+
+
+def export(root, homes, mask_contact=False, tz_name=None, lang="zh", *, source="all", sessions=()):
+    """Export matching native transcripts together, including archived copies."""
     markdown.resolve_tz(tz_name)
     root = root.expanduser().resolve()
+    homes = {key: path.expanduser().resolve() for key, path in homes.items()}
     if any(root == p or p in root.parents for p in homes.values()):
         raise ValueError("output must be outside source directories")
-    root.mkdir(parents=True, exist_ok=False)
-    root.chmod(0o700)
+    root.mkdir(mode=0o700, parents=True, exist_ok=False)
 
     def save(path, value):
-        path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-        path.chmod(0o600)
+        with new_file(path) as handle:
+            json.dump(value, handle, ensure_ascii=False, indent=2)
 
-    inventory = reader.discover(homes)
+    inventory = select_inventory(reader.discover(homes, source=source), source, sessions)
     inventory["snapshot_at"] = datetime.now(timezone.utc).isoformat()
     save(root / "inventory.json", inventory)
 
     titles = {}
-    for path in sorted(homes["codex"].glob("state_*.sqlite"), reverse=True):
-        try:
-            with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as conn:
-                for sid, title in conn.execute("select id,title from threads"):
-                    if title:
-                        titles.setdefault(sid, title)
-        except sqlite3.Error:
-            continue
+    codex_ids = {s["session_id"] for s in inventory["sessions"] if s["provider"] == "codex"}
+    if codex_ids:
+        for path in sorted(homes["codex"].glob("state_*.sqlite"), reverse=True):
+            try:
+                with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+                    if sessions:
+                        for sid in codex_ids - titles.keys():
+                            row = conn.execute("select title from threads where id = ?", (sid,)).fetchone()
+                            if row and row[0]:
+                                titles[sid] = row[0]
+                    else:
+                        for sid, title in conn.execute("select id,title from threads"):
+                            if title and sid in codex_ids:
+                                titles.setdefault(sid, title)
+            except sqlite3.Error:
+                continue
 
     groups = defaultdict(list)
     for item in inventory["sessions"]:
         groups[(item["provider"], item["session_id"])].append(item)
 
     manifest, counts = [], Counter()
+    if groups:
+        (root / "sessions").mkdir(mode=0o700)
     for number, ((provider, sid), items) in enumerate(groups.items(), 1):
         folder = root / "sessions" / f"{provider}-{sid}"
-        folder.mkdir(parents=True)
-        (root / "sessions").chmod(0o700)
-        folder.chmod(0o700)
+        folder.mkdir(mode=0o700)
         args = argparse.Namespace(source=provider, session=[sid], since=None, until=None, limit=0)
         events_path = folder / "events.jsonl"
         md_path = folder / "01-expanded.md"
-        with events_path.open("x", encoding="utf-8") as out:
+        with new_file(events_path) as out:
             result = reader.extract({**inventory, "sessions": items, "missing": [], "issues": []}, args, out)
-        events_path.chmod(0o600)
         save(folder / "read-summary.json", result)
-        with events_path.open(encoding="utf-8") as source, md_path.open("x", encoding="utf-8") as out:
+        with events_path.open(encoding="utf-8") as events, new_file(md_path) as out:
             for chunk in markdown.iter_render(
-                (json.loads(row) for row in source),
+                (json.loads(row) for row in events),
                 events_path,
                 mask_contact=mask_contact,
                 event_count=result["events"],
@@ -71,13 +111,12 @@ def export(root, homes, mask_contact=False, tz_name=None, lang="zh"):
                 lang=lang,
             ):
                 out.write(chunk + "\n")
-        md_path.chmod(0o600)
         counts.update(result["counts"])
         record = dict(
             number=number,
             provider=provider,
             session_id=sid,
-            title=titles.get(sid) or sid,
+            title=titles.get(sid, sid) if provider == "codex" else sid,
             events=result["events"],
             counts=result["counts"],
             folder=str(folder),
@@ -87,9 +126,9 @@ def export(root, homes, mask_contact=False, tz_name=None, lang="zh"):
             issues=result["issues"],
         )
         manifest.append(record)
-        save(root / "manifest.json", manifest)
         print(json.dumps(dict(number=number, total=len(groups), events=result["events"])), flush=True)
 
+    save(root / "manifest.json", manifest)
     growing = []
     for item in inventory["sessions"]:
         try:
@@ -113,25 +152,45 @@ def export(root, homes, mask_contact=False, tz_name=None, lang="zh"):
         missing=inventory["missing"],
         multica=inventory["sources"]["multica"],
     )
+    if sessions:
+        unmatched = set(sessions)
+        for item in inventory["sessions"]:
+            unmatched.discard(item["session_id"])
+            unmatched.difference_update(link["agent_id"] for link in item["paseo"])
+        result["unmatched_session_ids"] = sorted(unmatched)
     save(root / "run-summary.json", result)
     return result
 
 
 def main():
-    """CLI entry point for exporting all discovered local transcripts."""
+    """CLI entry point for exporting local transcripts."""
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "examples:\n"
             "  session-export ~/Documents/session-reader/2026-11-30\n"
-            "  session-export ./export-run --lang en --tz UTC"
+            "  session-export ./export-run --lang en --tz UTC\n"
+            "  session-export ./selected --source codex --session SESSION_ID\n\n"
+            "A filtered export with no matching transcript writes an empty manifest and exits 2."
         ),
     )
     parser.add_argument(
         "output",
         type=Path,
         help="new output directory outside source directories (must not already exist)",
+    )
+    parser.add_argument(
+        "--source",
+        choices=("all", "codex", "claude", "paseo"),
+        default="all",
+        help="restrict export to a provider or to Paseo-linked sessions",
+    )
+    parser.add_argument(
+        "--session",
+        action="append",
+        default=[],
+        help="native session ID or Paseo agent ID (repeat to include multiple sessions)",
     )
     parser.add_argument(
         "--mask-contact",
@@ -173,8 +232,12 @@ def main():
             mask_contact=args.mask_contact,
             tz_name=args.tz,
             lang=args.lang,
+            source=args.source,
+            sessions=args.session,
         )
         print(json.dumps(result, ensure_ascii=False))
+        if (args.session or args.source != "all") and not result["sessions"]:
+            return 2
         return 0
     except (OSError, ValueError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)

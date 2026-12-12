@@ -2,11 +2,31 @@
 
 [![skills.sh](https://skills.sh/b/Ferryyer/session-reader?style=flat-square)](https://skills.sh/Ferryyer/session-reader)
 
-Read-only local agent transcript discovery, normalization, and traceable Markdown rendering for **Codex**, **Claude Code** (including subagents), and **Paseo** — built on Python 3.9+ with **zero third-party runtime dependencies**.
+Export one local **Codex** or **Claude Code** conversation as Markdown and JSONL, with a link back to each source line. Also supports Paseo agent IDs. Python 3.9+ with no runtime dependencies.
 
-> **中文简介**：零第三方依赖的 Python 3.9+ 本地智能体会话只读提取工具与 Agent Skill，支持完整扫描 **Codex**（含未归档与写入中会话）、**Claude Code**（含子代理）及 **Paseo** 本地日志，输出带精确字节/行号溯源的 `events.jsonl`、`01-expanded.md` 以及仅剔除空洞防御性措辞的 `02-no-defensive.md` 全文。
+用一条命令导出指定的 Codex、Claude Code 会话或 Paseo 关联记录，生成 Markdown 和 JSONL。保留原文行号与字节位置，只读源文件。
 
-Works both as a standalone CLI toolkit (`session-reader`, `session-export`, `session-render`, `session-clean`) and directly as an open Agent Skill (`SKILL.md` + `scripts/`).
+### Export a conversation / 导出一个会话
+
+From a checkout, replace `SESSION_ID` with an ID from the listing. Choose a new directory outside the agent data folders. / 在仓库目录运行，将 `SESSION_ID` 换成列表中的会话 ID，输出目录须独立且尚不存在。
+
+```sh
+python3 scripts/read_sessions.py list --source codex
+python3 scripts/export_all.py ./selected --source codex --session SESSION_ID
+```
+
+```text
+selected/
+├── inventory.json
+├── manifest.json
+├── run-summary.json
+└── sessions/codex-SESSION_ID/
+    ├── events.jsonl
+    ├── 01-expanded.md
+    └── read-summary.json
+```
+
+**Keep exports private.** Tool inputs, results and paths can contain sensitive data. `--mask-contact` applies only to the rendered Markdown. / 导出结果可能包含敏感内容，联系方式遮盖仅作用于 Markdown。
 
 ---
 
@@ -46,7 +66,7 @@ This registers four CLI commands:
 
 | Command | Script equivalent | Purpose |
 | --- | --- | --- |
-| `session-export` | `python3 scripts/export_all.py` | Discover and export all local sessions into a new directory |
+| `session-export` | `python3 scripts/export_all.py` | Export all or selected local sessions into a new directory |
 | `session-reader` | `python3 scripts/read_sessions.py` | List sessions or extract filtered events (`--session`, `--since`, `--until`) |
 | `session-render` | `python3 scripts/render_markdown.py` | Render normalized `events.jsonl` to traceable Markdown (`01-expanded.md`) |
 | `session-clean` | `python3 scripts/remove_defensive.py` | Apply verified local edits to assistant prose (`02-no-defensive.md`) |
@@ -70,6 +90,18 @@ Or invoke directly from the repository root with `python3 scripts/export_all.py 
 ---
 
 ## CLI Usage
+
+### Select sessions / 按会话导出
+
+```sh
+session-export ./review --source claude --session FIRST_ID --session SECOND_ID
+session-export ./linked --source paseo --session AGENT_ID
+```
+
+- `--session` accepts native session IDs or Paseo agent IDs. Repeat it to select more than one. `--source` restricts matches to `codex`, `claude`, or `paseo` (linked transcripts). Its default is `all`.
+- Selected transcripts stay grouped by provider and native ID, including corresponding archived copies. Each session gets a separate directory. The inventory and manifest use the same selection. Discovery problems are counted by type without unrelated file paths.
+- A filtered run with no matching transcript writes an empty manifest and exits with status 2. Check `unmatched_session_ids` in `run-summary.json` for requested IDs without a transcript, including partial matches. For event-level time ranges use `session-reader read` below.
+- 可重复传入 `--session`，用 `--source` 限定来源。每个会话单独导出，筛选后无匹配日志时写出空索引并以状态码 2 退出。不提供筛选条件时导出全部会话。
 
 ### Export all sessions (including unarchived & active)
 

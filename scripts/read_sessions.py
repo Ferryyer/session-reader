@@ -96,9 +96,11 @@ def rows(path, size, issues):
             yield line_no, start, stream.tell(), value
 
 
-def discover(homes):
+def discover(homes, *, source="all"):
     sessions, issues = [], []
     for provider, folders in (("codex", ("sessions", "archived_sessions")), ("claude", ("projects",))):
+        if source not in ("all", "paseo", provider):
+            continue
         for folder in folders:
             for path in sorted((homes[provider] / folder).rglob("*.jsonl")):
                 try:
@@ -124,6 +126,8 @@ def discover(homes):
             candidates = [x for x in candidates if isinstance(x, str)]
             link = {"agent_id": record.get("id", path.stem), "title": record.get("title"),
                     "cwd": record.get("cwd"), "metadata_path": str(path)}
+            if not isinstance(link["agent_id"], str) or not isinstance(provider, (str, type(None))):
+                raise ValueError("invalid Paseo identity")
             matched = []
             for sid in candidates:
                 for session in by_id.get((provider, sid), []):

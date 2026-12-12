@@ -20,7 +20,8 @@ compatibility: Python 3.9+ standard library only (zero third-party runtime depen
 | 当前场景或任务 | 执行动作与按需参考 |
 | --- | --- |
 | 全量发现并展开全部本地会话（含未归档与写入中） | 直接运行下方 `export_all.py` / `session-export` 工作流，使用全新的独立输出目录。 |
-| 按指定 `SESSION_ID`、来源（`codex`/`claude`/`paseo`）或时间窗口提取 | 直接运行下方 `read_sessions.py`（`list` / `read`）+ `render_markdown.py` 工作流。 |
+| 按会话或来源分别导出完整 JSONL 和 Markdown | 给 `session-export` 指定 `--source` 和可重复的 `--session`。未命中日志时退出码为 2，检查空索引与缺失记录。 |
+| 按时间窗口提取或只需一份事件流 | 直接运行下方 `read_sessions.py`（`list` / `read`）+ `render_markdown.py` 工作流。 |
 | 对 `01-expanded.md` 做“仅去防御性表述”编校生成 `02-no-defensive.md` | 按下方「去防御性表述」规则编写 `defensive-edits.jsonl` 并执行 `remove_defensive.py`。 |
 | 排查 Codex/Claude 子代理/Paseo/Multica 来源边界、去重逻辑或 `events.jsonl` 字段契约 | 按需阅读 [providers-and-schema.md](references/providers-and-schema.md) 对应小节。 |
 
@@ -41,6 +42,9 @@ compatibility: Python 3.9+ standard library only (zero third-party runtime depen
 ```bash
 # 1. 全量发现、提取并渲染（输出目录必须尚不存在；可选 --lang {zh,en} --tz Asia/Shanghai --mask-contact）
 python3 scripts/export_all.py /absolute/output/new-run
+
+# 指定会话时使用独立输出目录，可重复传入 --session
+python3 scripts/export_all.py ./selected --source codex --session SESSION_ID
 
 # 2. 按会话 ID 或带时区的时间区间 [since, until) 提取并渲染
 python3 scripts/read_sessions.py list --output /absolute/output/inventory.json
