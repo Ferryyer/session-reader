@@ -1,9 +1,11 @@
 """Run all four installed entry points against an isolated synthetic session."""
 
+import hashlib
 import json
 import os
 import subprocess
 import sysconfig
+import tarfile
 import tempfile
 from importlib.metadata import distribution
 from pathlib import Path
@@ -11,11 +13,31 @@ from pathlib import Path
 import session_reader
 
 
+def check_release_files(dist):
+    root = Path(__file__).resolve().parents[2] / "dist"
+    (sdist,) = root.glob("*.tar.gz")
+    (wheel,) = root.glob("*.whl")
+    checksums = "".join(
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+        for path in (wheel, sdist)
+    )
+    assert (root / "SHA256SUMS").read_bytes() == checksums.encode("ascii")
+    with tarfile.open(sdist) as archive:
+        for item in archive:
+            assert item.uid == item.gid == 0 and not item.uname and not item.gname, item.name
+            assert item.isfile() or item.isdir()
+            path = Path(item.name)
+            if item.isfile() and path.parent.name == "scripts" and path.suffix == ".py":
+                installed = Path(dist.locate_file("session_reader")) / path.name
+                assert archive.extractfile(item).read() == installed.read_bytes(), item.name
+
+
 def main():
     dist = distribution("session-reader")
     plugin = Path(__file__).resolve().parents[2] / ".claude-plugin" / "plugin.json"
     assert dist.version == session_reader.__version__ == json.loads(plugin.read_text())["version"]
     assert dist.metadata["License-Expression"] == "MIT"
+    check_release_files(dist)
     assert not dist.requires
     assert any(str(f).endswith(".dist-info/licenses/LICENSE") for f in dist.files)
 
@@ -30,7 +52,8 @@ def main():
             name = tool + (".exe" if os.name == "nt" else "")
             command = Path(sysconfig.get_path("scripts")) / name
             result = subprocess.run(
-                [command, *args], env=env, cwd=root, capture_output=True, encoding="utf-8"
+                [command, *args], env=env, cwd=root, capture_output=True, encoding="utf-8",
+                check=False,  # Some CLI checks deliberately expect a nonzero status.
             )
             assert result.returncode == expected, (tool, result.returncode, result.stderr)
             return result.stdout
