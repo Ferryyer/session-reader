@@ -20,7 +20,7 @@ compatibility: Python 3.9+ standard library only (zero third-party runtime depen
 | 当前场景或任务 | 执行动作与按需参考 |
 | --- | --- |
 | 全量发现并展开全部本地会话（含未归档与写入中） | 直接运行下方 `export_all.py` / `session-export` 工作流，使用全新的独立输出目录。 |
-| 按会话或来源分别导出完整 JSONL 和 Markdown | 给 `session-export` 指定 `--source` 和可重复的 `--session`。未命中日志时退出码为 2，检查空索引与缺失记录。 |
+| 按会话或来源分别导出完整 JSONL 和 Markdown | 给 `session-export` 指定 `--source` 和可重复的 `--session`。按 Codex 线程 ID 选择会包含回退前的版本。只需一个版本时使用 `--rollout`。未命中日志时退出码为 2，检查空索引与缺失记录。 |
 | 按时间窗口提取或只需一份事件流 | 直接运行下方 `read_sessions.py`（`list` / `read`）+ `render_markdown.py` 工作流。 |
 | 对 `01-expanded.md` 做“仅去防御性表述”编校生成 `02-no-defensive.md` | 按下方「去防御性表述」规则编写 `defensive-edits.jsonl` 并执行 `remove_defensive.py`。 |
 | 排查 Codex/Claude 子代理/Paseo/Multica 来源边界、去重逻辑或 `events.jsonl` 字段契约 | 按需阅读 [providers-and-schema.md](references/providers-and-schema.md) 对应小节。 |
@@ -43,8 +43,12 @@ compatibility: Python 3.9+ standard library only (zero third-party runtime depen
 # 1. 全量发现、提取并渲染（输出目录必须尚不存在；可选 --lang {zh,en} --tz Asia/Shanghai --mask-contact）
 python3 scripts/export_all.py /absolute/output/new-run
 
-# 指定会话时使用独立输出目录，可重复传入 --session
-python3 scripts/export_all.py ./selected --source codex --session SESSION_ID
+# 先确认版本，按 rollout_id 导出一个 Codex 版本
+python3 scripts/read_sessions.py list --source codex --session THREAD_ID
+python3 scripts/export_all.py ./selected --rollout ROLLOUT_ID
+
+# 需要整个线程的各个版本时再使用 --session，各版本独立导出
+python3 scripts/export_all.py ./versions --source codex --session THREAD_ID
 
 # 2. 按会话 ID 或带时区的时间区间 [since, until) 提取并渲染
 python3 scripts/read_sessions.py list --output /absolute/output/inventory.json
@@ -77,6 +81,7 @@ python3 scripts/remove_defensive.py \
 | 退出码 / 运行时状态 | 含义与后续处理动作 |
 | --- | --- |
 | 退出码 `0` | 提取、渲染或去防御校验通过；核对事件总数与用户输入/工具事件零变动后交付产物。 |
+| `history_prefix_not_included` 或 `thread_id_mismatch` | 历史前段另存或文件头与线程标识冲突。说明缺口，勿把结果当作完整历史。只按用户授权的范围读取，禁止沿引用自动扩大范围。 |
 | `read_sessions.py read` 退出码 `2` | 过滤条件命中 `0` 条可提取事件；核查 `--since`/`--until` 时区偏移、`--source` 范围，或查阅 [providers-and-schema.md](references/providers-and-schema.md#来源解析细则) 排查仅含旧式 `event_msg` 的日志，禁止据此断言“该时段无工作”。 |
 | 退出码 `1`（路径冲突或边界拒绝） | 目标路径已存在或落入源日志目录内；换用来源目录外的新时间戳路径，**严禁删除或覆盖已有导出**。 |
 | 退出码 `1`（`remove_defensive.py` 校验失败） | `before` 未唯一匹配、编辑区间重叠或触碰受保护代码块/引用/表格；缩小 `before` 上下文并重跑，禁止改用宽泛正则硬替。 |

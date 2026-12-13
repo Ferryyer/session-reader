@@ -6,6 +6,9 @@
 
 - **Codex（`CODEX_HOME`，默认 `~/.codex`）**
   - 同时扫描 `sessions/`（活跃/未归档）与 `archived_sessions/` 下的 JSONL，并以 `?mode=ro` 只读查询 `state_*.sqlite` 补充会话标题。
+  - [标准文件名](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/rollout/src/rollout_file_name.rs) 的时间戳后通常只有一个 UUID，兼作线程和版本标识。回退产生的 `<thread_id>_<rollout_id>` 包含两个 UUID。其他名称沿用原有规则，取末尾 UUID 或文件名去掉扩展名。清单和索引都单列这两个字段。SQLite 标题按稳定线程 ID 查询。
+  - `--session` 可匹配任一标识，按线程 ID 会命中该线程的所有版本。原始版本 ID 与线程 ID 相同时，使用 `--rollout` 精确限定版本。相同版本的归档副本与活跃副本归在同一组，不跨版本去重。
+  - 仅在读取选中的文件时检查首行 `session_meta`。若 `payload.id` 与从文件名识别的线程 UUID 不同，跳过该文件的事件并报告 `thread_id_mismatch`。不自动读取父会话。历史前段另存时报告 `history_prefix_not_included`。
   - 仅提取 `response_item` 中的用户/助手消息及工具调用/结果；跳过镜像 `event_msg`、系统/开发者消息及 `reasoning` 块以避免重复。
   - 仅包含旧式 `event_msg` 的历史文件可能无可提取事件，属于格式边界，不能据此推断该时段没有工作记录。
 - **Claude Code（`CLAUDE_CONFIG_DIR`，默认 `~/.claude`）**
@@ -27,13 +30,16 @@
 | `schema_version` | 固定为整数 `1` |
 | `event_id` | 基于 `provider`、`session_id`、记录行号/ID、块序号、`kind`、`timestamp` 与 `data` 计算的确定性 SHA-256 十六进制摘要，可供下游幂等去重 |
 | `provider` | `"codex"` 或 `"claude"` |
-| `session_id` | 归一化会话/子代理标识（Codex 为 UUID，Claude/子代理为文件 stem） |
-| `native_session_id` | 原生 `sessionId`（用于将 Claude 子代理回链至主会话） |
+| `session_id` | Codex 为版本标识 `rollout_id`，Claude/子代理为文件 stem |
+| `native_session_id` | Codex 为稳定的 `thread_id`，Claude 的原生 `sessionId` 可将子代理回链至主会话 |
+| `codex_lineage` | 按需保留首行中的 `root_session_id`、`parent_thread_id`、`forked_from_id`、`forked_from_ordinal_exclusive`、`subagent_history_start_ordinal` 和 `history_base`。仅接受 UUID 与非负整数，不复制其他会话头内容 |
 | `timestamp` | 原始事件 ISO-8601 时间戳 |
 | `kind` | `"user_input"` \| `"assistant_output"` \| `"tool_call"` \| `"tool_result"` |
 | `data` | 归一化载荷：消息含 `text` 与 `attachments`（仅保留路径/非 `data:` URL 引用，省略二进制并标 `binary_omitted: true`）；工具调用含 `name`、`call_id`、`input`；工具返回含 `call_id`（未知时保持 `null`，不臆造配对）与 `output` |
 | `paseo` | 关联的 Paseo 元数据列表（无关联时为空列表）。仅按别名选择时保留选中项，按原生 ID 选择时保留全部关联 |
 | `provenance` | 精确溯源信息：`path`、`line`、`byte_start`、`byte_end`、`snapshot_size_bytes`、`record_id`、`block_index`、`archived` |
+
+Codex 事件的 `provenance.ordinal` 保留有效的原生记录序号。[上游协议](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/protocol.rs) 中的 `history_base.thread_id` 指向另存前段的物理版本，导出为 `history_base.rollout_id`，并保留 `end_ordinal_exclusive` 和 `end_byte_offset`。两处边界均以所引用的版本为准，不能当作当前文件的行号或偏移量。
 
 ### 边界保证
 - **快照边界**：按发现文件时的字节长度截断读取；正在追加的尾行若未闭合则延后并报告 `incomplete_tail`，损坏 JSON 行记录警告而不中断整批导出。

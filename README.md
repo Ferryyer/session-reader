@@ -8,11 +8,11 @@ Export one local **Codex** or **Claude Code** conversation as Markdown and JSONL
 
 ### Export a conversation / 导出一个会话
 
-From a checkout, replace `SESSION_ID` with an ID from the listing. Choose a new directory outside the agent data folders. / 在仓库目录运行，将 `SESSION_ID` 换成列表中的会话 ID，输出目录须独立且尚不存在。
+From a checkout, replace `ROLLOUT_ID` with one `rollout_id` from the listing. Choose a new directory outside the agent data folders. / 在仓库目录运行，将 `ROLLOUT_ID` 换成列表中的一个 `rollout_id`。输出目录须独立且尚不存在。
 
 ```sh
 python3 scripts/read_sessions.py list --source codex
-python3 scripts/export_all.py ./selected --source codex --session SESSION_ID
+python3 scripts/export_all.py ./selected --rollout ROLLOUT_ID
 ```
 
 ```text
@@ -20,7 +20,7 @@ selected/
 ├── inventory.json
 ├── manifest.json
 ├── run-summary.json
-└── sessions/codex-SESSION_ID/
+└── sessions/codex-ROLLOUT_ID/
     ├── events.jsonl
     ├── 01-expanded.md
     └── read-summary.json
@@ -76,7 +76,7 @@ This registers four CLI commands:
 | Command | Script equivalent | Purpose |
 | --- | --- | --- |
 | `session-export` | `python3 scripts/export_all.py` | Export all or selected local sessions into a new directory |
-| `session-reader` | `python3 scripts/read_sessions.py` | List sessions or extract filtered events (`--session`, `--since`, `--until`) |
+| `session-reader` | `python3 scripts/read_sessions.py` | List sessions or extract filtered events (`--session`, `--rollout`, `--since`, `--until`) |
 | `session-render` | `python3 scripts/render_markdown.py` | Render normalized `events.jsonl` to traceable Markdown (`01-expanded.md`) |
 | `session-clean` | `python3 scripts/remove_defensive.py` | Apply verified local edits to assistant prose (`02-no-defensive.md`) |
 
@@ -108,13 +108,30 @@ session-export ./linked --source paseo --session AGENT_ID
 ```
 
 - `--session` accepts native session IDs or Paseo agent IDs. Repeat it to select more than one. `--source` restricts matches to `codex`, `claude`, or `paseo` (linked transcripts). Its default is `all`.
-- Selected transcripts stay grouped by provider and native ID, including corresponding archived copies. Each session gets a separate directory. The inventory and manifest use the same selection.
+- Each transcript gets its own directory. Active and archived copies of the same transcript are grouped together. The inventory and manifest use the same selection.
 - `session-reader list`, `session-reader read` and `session-export` use the same provider and ID selection. Choosing a Paseo alias includes just the requested aliases. Choosing the native session ID retains all of its linked aliases. A provider filter limits native log discovery. Local Paseo metadata is still inspected to resolve aliases.
 - Filtered discovery errors contain counts by type. Errors while reading a selected transcript retain the file and line where available.
 
 - A filtered run with no matching transcript writes an empty manifest and exits with status 2. Check `unmatched_session_ids` in `run-summary.json` for requested IDs without a transcript, including partial matches. For event-level time ranges use `session-reader read` below.
 - 可重复传入 `--session`，用 `--source` 限定来源。每个会话单独导出，筛选后无匹配日志时写出空索引并以状态码 2 退出。不提供筛选条件时导出全部会话。
 - 按 Paseo 别名筛选时，只输出指定别名。指定原生会话 ID 时保留该会话的全部关联。来源筛选限制原生日志扫描，仍需读取本地 Paseo 元数据以解析关联。筛选后的发现错误只汇总数量，已选日志的解析错误保留出处。
+
+### Codex versions after a revert / 回退后的会话版本
+
+A Codex thread can have several saved versions. Its `thread_id` stays the same across a revert. Each physical transcript has a `rollout_id`. The original rollout often has the same ID as the thread.
+
+```sh
+session-reader list --source codex --session THREAD_ID
+session-export ./versions --source codex --session THREAD_ID
+session-export ./one-version --rollout ROLLOUT_ID
+session-reader read --rollout ROLLOUT_ID --output ./one-version.jsonl
+```
+
+- **Use `--rollout` for one version**, including when the IDs are equal. Repeat it for several versions. It works with linked Codex transcripts under `--source paseo`. It cannot be combined with `--session` or `--source claude`. Check `unmatched_rollout_ids` in the export summary.
+- **Use `--session THREAD_ID` for all saved versions**, including older content that may have been reverted. A Paseo alias linked to the thread can also match several versions. Each version keeps its own directory and event IDs. No branches are stitched together or assumed to be current.
+- A version may refer to earlier history stored elsewhere. `history_prefix_not_included` means the export covers only locally selected records. The reader never follows parent, fork or history references automatically. A conflicting UUID in the first session header produces `thread_id_mismatch` and skips that file's events.
+- 回退前后的 Codex 记录可能共用同一 `thread_id`。按线程 ID 或关联到线程的 Paseo 别名选择时，可能导出已回退的内容。只想导出指定版本时，请从列表复制 `rollout_id`，使用可重复的 `--rollout`。即使两个标识相同也应这样做。
+- 不自动追溯父会话或拼接历史。出现 `history_prefix_not_included` 表示该版本引用了另存的前段记录，当前文件只含部分历史。首条会话头与文件标识冲突时跳过该文件的事件并报告 `thread_id_mismatch`。
 
 ### Export all sessions (including unarchived & active)
 
@@ -172,8 +189,9 @@ Each line in `events.jsonl` is a JSON object (`schema_version: 1`):
 
 - `event_id`: Deterministic SHA-256 hex digest of provider, session, record ID/line, block index, kind, timestamp, and data
 - `provider`: `"codex"` or `"claude"`
-- `session_id`: Normalized session/transcript ID (UUID for Codex, file stem for Claude/subagents)
-- `native_session_id`: Native `sessionId` when present (links Claude subagents back to parent session)
+- `session_id` stays the physical Codex rollout ID or the Claude transcript file stem.
+- `native_session_id` holds the stable Codex thread ID or the native Claude `sessionId` when present.
+- `codex_lineage` can include root, parent and fork IDs plus history boundaries from the first session header. A record ordinal, if present, is stored in `provenance.ordinal`. See the [schema](references/providers-and-schema.md).
 - `timestamp`: Original event timestamp
 - `kind`: `"user_input"` | `"assistant_output"` | `"tool_call"` | `"tool_result"`
 - `data`: Normalized payload (`text`/`attachments`, `name`/`call_id`/`input`, or `call_id`/`output`)

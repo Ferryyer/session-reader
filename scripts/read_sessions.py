@@ -10,7 +10,13 @@ from pathlib import Path
 import re
 import sys
 
-UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.I)
+UUID_TEXT = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+UUID = re.compile(UUID_TEXT + "$", re.I)
+ROLLOUT = re.compile(
+    r"rollout-(?P<stamp>\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-"
+    rf"(?P<thread>{UUID_TEXT})(?:_(?P<rollout>{UUID_TEXT}))?",
+    re.I,
+)
 OMIT = object()
 MEDIA = {"image", "input_image", "image_url", "audio", "input_audio", "document"}
 PRIVATE_BLOCKS = {"thinking", "redacted_thinking", "reasoning"}
@@ -96,6 +102,64 @@ def rows(path, size, issues):
             yield line_no, start, stream.tell(), value
 
 
+def transcript_ids(provider, stem):
+    """Preserve the filename-based transcript key across Codex thread reverts."""
+    if provider != "codex":
+        return {"session_id": stem}
+    matched = ROLLOUT.fullmatch(stem)
+    if matched:
+        try:
+            datetime.strptime(matched["stamp"], "%Y-%m-%dT%H-%M-%S")
+        except ValueError:
+            matched = None
+    if matched:
+        thread = matched["thread"]
+        rollout = matched["rollout"] or thread
+    else:
+        # Also support exported, renamed and pre-canonical log names.
+        suffix = UUID.search(stem)
+        thread = rollout = suffix.group() if suffix else stem
+    return {"session_id": rollout, "rollout_id": rollout, "thread_id": thread}
+
+
+def native_ids(session):
+    return {session["session_id"], session.get("thread_id", session["session_id"])}
+
+
+def codex_lineage(payload):
+    """Copy only structural identifiers and history boundaries from session_meta."""
+    result = {}
+    if not isinstance(payload, dict):
+        return result
+    source = payload.get("source")
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+    parent = payload.get("parent_thread_id")
+    if parent is None and isinstance(spawn, dict):
+        parent = spawn.get("parent_thread_id")
+    for key, value in (("root_session_id", payload.get("session_id")),
+                       ("parent_thread_id", parent),
+                       ("forked_from_id", payload.get("forked_from_id"))):
+        if isinstance(value, str) and UUID.fullmatch(value):
+            result[key] = value
+    for key in ("forked_from_ordinal_exclusive", "subagent_history_start_ordinal"):
+        value = payload.get(key)
+        if type(value) is int and value >= 0:
+            result[key] = value
+    base = payload.get("history_base")
+    if isinstance(base, dict):
+        # The upstream field is called thread_id but points to a physical rollout.
+        rollout = base.get("thread_id")
+        end = base.get("end_ordinal_exclusive")
+        offset = base.get("end_byte_offset")
+        if (isinstance(rollout, str) and UUID.fullmatch(rollout)
+                and type(end) is int and end >= 0 and type(offset) is int and offset >= 0):
+            result["history_base"] = {
+                "rollout_id": rollout, "end_ordinal_exclusive": end, "end_byte_offset": offset,
+            }
+    return result
+
+
 def discover(homes, *, source="all"):
     sessions, issues = [], []
     for provider, folders in (("codex", ("sessions", "archived_sessions")), ("claude", ("projects",))):
@@ -105,9 +169,8 @@ def discover(homes, *, source="all"):
             for path in sorted((homes[provider] / folder).rglob("*.jsonl")):
                 try:
                     stat = path.stat()
-                    match = UUID.search(path.stem)
-                    sid = match.group() if provider == "codex" and match else path.stem
-                    sessions.append({"provider": provider, "session_id": sid, "path": str(path),
+                    ids = transcript_ids(provider, path.stem)
+                    sessions.append({"provider": provider, **ids, "path": str(path),
                                      "size_bytes": stat.st_size, "archived": folder == "archived_sessions" if provider == "codex" else None,
                                      "modified_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
                                      "status": "available", "paseo": []})
@@ -115,7 +178,8 @@ def discover(homes, *, source="all"):
                     issues.append({"path": str(path), "status": "stat_failed", "error": type(exc).__name__})
     by_id = {}
     for session in sessions:
-        by_id.setdefault((session["provider"], session["session_id"]), []).append(session)
+        for identifier in native_ids(session):
+            by_id.setdefault((session["provider"], identifier), []).append(session)
     missing = []
     for path in sorted((homes["paseo"] / "agents").rglob("*.json")):
         try:
@@ -196,16 +260,18 @@ def selected(session, args):
         return False
     if args.source not in ("all", "paseo") and session["provider"] != args.source:
         return False
-    ids = {session["session_id"], *(x["agent_id"] for x in session.get("paseo", []))}
+    if getattr(args, "rollout", None):
+        return session.get("rollout_id") in args.rollout
+    ids = native_ids(session).union(x["agent_id"] for x in session.get("paseo", []))
     return not args.session or bool(ids.intersection(args.session))
 
 
-def select_inventory(inventory, source, sessions):
+def select_inventory(inventory, source, sessions, rollouts=()):
     """Restrict both extracted events and the index saved alongside them."""
-    if source == "all" and not sessions:
+    if source == "all" and not sessions and not rollouts:
         return inventory
     inventory = dict(inventory)
-    selection = argparse.Namespace(source=source, session=set(sessions or ()))
+    selection = argparse.Namespace(source=source, session=set(sessions or ()), rollout=set(rollouts))
     providers = {"multica"}
     for key in ("sessions", "missing"):
         matches = []
@@ -213,7 +279,7 @@ def select_inventory(inventory, source, sessions):
             if not selected(item, selection):
                 continue
             links = item["paseo"]
-            if sessions and item["session_id"] not in selection.session:
+            if sessions and native_ids(item).isdisjoint(selection.session):
                 links = [link for link in links if link["agent_id"] in selection.session]
             if links:
                 providers.add("paseo")
@@ -231,14 +297,27 @@ def select_inventory(inventory, source, sessions):
 
 
 def extract(inventory, args, out):
-    inventory = select_inventory(inventory, args.source, args.session)
+    inventory = select_inventory(inventory, args.source, args.session, getattr(args, "rollout", ()))
     counts, issues, seen = Counter(), list(inventory["issues"]), set()
     limit_reached = False
     sessions, missing = inventory["sessions"], inventory["missing"]
     for session in sessions:
         path = Path(session["path"])
+        lineage = {}
         try:
             for line, start, end, row in rows(path, session["size_bytes"], issues):
+                if line == 1 and session["provider"] == "codex" and row.get("type") == "session_meta":
+                    payload = row.get("payload")
+                    declared = payload.get("id") if isinstance(payload, dict) else None
+                    thread = session.get("thread_id")
+                    if (thread and UUID.fullmatch(thread) and isinstance(declared, str)
+                            and UUID.fullmatch(declared) and declared.lower() != thread.lower()):
+                        issues.append({"path": str(path), "line": line, "status": "thread_id_mismatch"})
+                        break
+                    lineage = codex_lineage(payload)
+                    if isinstance(payload, dict) and payload.get("history_base") is not None:
+                        issues.append({"path": str(path), "line": line,
+                                       "status": "history_prefix_not_included"})
                 timestamp = row.get("timestamp")
                 for index, (kind, data, native_id) in enumerate(normalize(session["provider"], row)):
                     if args.since or args.until:
@@ -264,6 +343,13 @@ def extract(inventory, args, out):
                              "paseo": session["paseo"], "provenance": {"path": str(path), "line": line,
                              "byte_start": start, "byte_end": end, "snapshot_size_bytes": session["size_bytes"],
                              "record_id": native_id, "block_index": index, "archived": session["archived"]}}
+                    if session["provider"] == "codex":
+                        event["native_session_id"] = session.get("thread_id", session["session_id"])
+                        if lineage:
+                            event["codex_lineage"] = lineage
+                        ordinal = row.get("ordinal")
+                        if type(ordinal) is int and ordinal >= 0:
+                            event["provenance"]["ordinal"] = ordinal
                     out.write(json.dumps(event, ensure_ascii=False) + "\n")
                     counts[kind] += 1
                 if limit_reached:
@@ -300,11 +386,16 @@ def main():
         default="all",
         help="filter by transcript source (default: all)",
     )
-    parser.add_argument(
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
         "--session",
         action="append",
         default=[],
-        help="session ID or Paseo agent ID to read (repeatable)",
+        help="thread ID (all versions), transcript ID or Paseo agent ID (repeatable)",
+    )
+    selection.add_argument(
+        "--rollout", action="append", default=[],
+        help="exact physical Codex rollout ID, excluding other versions (repeatable)",
     )
     parser.add_argument(
         "--since",
@@ -341,21 +432,23 @@ def main():
     args = parser.parse_args()
     if args.limit < 0 or (args.since and args.until and args.since >= args.until):
         parser.error("limit must be nonnegative; since must be earlier than until")
-    if args.command == "read" and not (args.session or args.since):
-        parser.error("read requires --session or --since")
+    if args.rollout and args.source == "claude":
+        parser.error("--rollout selects Codex files")
+    if args.command == "read" and not (args.session or args.rollout or args.since):
+        parser.error("read requires --session, --rollout or --since")
     homes = {key: getattr(args, key + "_home").expanduser().resolve() for key in ("codex", "claude", "paseo")}
     if args.output:
         output = args.output.expanduser().resolve()
         if any(output == root or root in output.parents for root in homes.values()):
             parser.error("output must be outside all source directories")
-    inventory = discover(homes, source=args.source)
+    inventory = discover(homes, source="codex" if args.rollout else args.source)
     out = sys.stdout
     try:
         if args.output:
             output.parent.mkdir(parents=True, exist_ok=True)
             out = os.fdopen(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8")
         if args.command == "list":
-            inventory = select_inventory(inventory, args.source, args.session)
+            inventory = select_inventory(inventory, args.source, args.session, getattr(args, "rollout", ()))
             json.dump(inventory, out, ensure_ascii=False, indent=2)
             out.write("\n")
             summary = {"transcripts": len(inventory["sessions"]), "missing": len(inventory["missing"]),
