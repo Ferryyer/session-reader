@@ -3,6 +3,7 @@
 import argparse
 from collections import defaultdict
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -97,14 +98,24 @@ def render_cleaned(input_path, output_path, edits, tz_name=None, lang="zh"):
         if set(grouped) - seen:
             raise ValueError("edit references missing event")
 
+    # Write a sibling temporary file so a rejected edit leaves no partial deliverable.
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temp = output_path.with_name(output_path.name + ".partial")
+    if output_path.exists():
+        raise FileExistsError(output_path)
     strings = markdown.LOCALE.get(lang, markdown.LOCALE["zh"])
-    with markdown.markdown_output(output_path) as out:
-        for index, chunk in enumerate(
-            markdown.iter_render(events(), input_path, event_count=count, tz_name=tz_name, lang=lang)
-        ):
-            if index == 0:
-                chunk = strings["cleaned_title"]
-            out.write(chunk + "\n")
+    try:
+        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as out:
+            for index, chunk in enumerate(
+                markdown.iter_render(events(), input_path, event_count=count, tz_name=tz_name, lang=lang)
+            ):
+                if index == 0:
+                    chunk = strings["cleaned_title"]
+                out.write(chunk + "\n")
+        temp.rename(output_path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
     return dict(events=count, edited_events=len(seen), edits=len(edits))
 
 
