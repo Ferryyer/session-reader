@@ -108,9 +108,13 @@ session-export ./linked --source paseo --session AGENT_ID
 ```
 
 - `--session` accepts native session IDs or Paseo agent IDs. Repeat it to select more than one. `--source` restricts matches to `codex`, `claude`, or `paseo` (linked transcripts). Its default is `all`.
-- Selected transcripts stay grouped by provider and native ID, including corresponding archived copies. Each session gets a separate directory. The inventory and manifest use the same selection. Discovery problems are counted by type without unrelated file paths.
+- Selected transcripts stay grouped by provider and native ID, including corresponding archived copies. Each session gets a separate directory. The inventory and manifest use the same selection.
+- `session-reader list`, `session-reader read` and `session-export` use the same provider and ID selection. Choosing a Paseo alias includes just the requested aliases. Choosing the native session ID retains all of its linked aliases. A provider filter limits native log discovery. Local Paseo metadata is still inspected to resolve aliases.
+- Filtered discovery errors contain counts by type. Errors while reading a selected transcript retain the file and line where available.
+
 - A filtered run with no matching transcript writes an empty manifest and exits with status 2. Check `unmatched_session_ids` in `run-summary.json` for requested IDs without a transcript, including partial matches. For event-level time ranges use `session-reader read` below.
 - 可重复传入 `--session`，用 `--source` 限定来源。每个会话单独导出，筛选后无匹配日志时写出空索引并以状态码 2 退出。不提供筛选条件时导出全部会话。
+- 按 Paseo 别名筛选时，只输出指定别名。指定原生会话 ID 时保留该会话的全部关联。来源筛选限制原生日志扫描，仍需读取本地 Paseo 元数据以解析关联。筛选后的发现错误只汇总数量，已选日志的解析错误保留出处。
 
 ### Export all sessions (including unarchived & active)
 

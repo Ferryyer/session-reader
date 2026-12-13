@@ -32,7 +32,7 @@
 | `timestamp` | 原始事件 ISO-8601 时间戳 |
 | `kind` | `"user_input"` \| `"assistant_output"` \| `"tool_call"` \| `"tool_result"` |
 | `data` | 归一化载荷：消息含 `text` 与 `attachments`（仅保留路径/非 `data:` URL 引用，省略二进制并标 `binary_omitted: true`）；工具调用含 `name`、`call_id`、`input`；工具返回含 `call_id`（未知时保持 `null`，不臆造配对）与 `output` |
-| `paseo` | 关联的 Paseo 元数据对象（无关联时为 `null`） |
+| `paseo` | 关联的 Paseo 元数据列表（无关联时为空列表）。仅按别名选择时保留选中项，按原生 ID 选择时保留全部关联 |
 | `provenance` | 精确溯源信息：`path`、`line`、`byte_start`、`byte_end`、`snapshot_size_bytes`、`record_id`、`block_index`、`archived` |
 
 ### 边界保证

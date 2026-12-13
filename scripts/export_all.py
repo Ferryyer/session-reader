@@ -18,31 +18,7 @@ except ImportError:
     import render_markdown as markdown
 
 
-def select_inventory(inventory, source, sessions):
-    """Restrict both extracted events and the index saved alongside them."""
-    if source == "all" and not sessions:
-        return inventory
-    selection = argparse.Namespace(source=source, session=set(sessions))
-    providers = {"multica"}
-    for key in ("sessions", "missing"):
-        selected = []
-        for item in inventory[key]:
-            if not reader.selected(item, selection):
-                continue
-            links = item["paseo"]
-            if sessions and item["session_id"] not in selection.session:
-                links = [link for link in links if link["agent_id"] in selection.session]
-            if links:
-                providers.add("paseo")
-            providers.add(item["provider"])
-            selected.append({**item, "paseo": links})
-        inventory[key] = selected
-    inventory["sources"] = {k: v for k, v in inventory["sources"].items() if k in providers}
-    # Discovery failures may not have a session ID. Keep counts without saving
-    # paths from unrelated sessions or malformed agent files.
-    counts = Counter(issue["status"] for issue in inventory["issues"])
-    inventory["issues"] = [{"status": status, "count": n} for status, n in counts.items()]
-    return inventory
+select_inventory = reader.select_inventory
 
 
 def new_file(path):
