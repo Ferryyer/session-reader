@@ -1,5 +1,6 @@
 """End-to-end selection checks using only temporary, invented transcripts."""
 
+import argparse
 import io
 import json
 from pathlib import Path
@@ -113,6 +114,85 @@ class SelectiveExportTests(unittest.TestCase):
                 self.assertNotIn("omit-", path.read_text(encoding="utf-8"))
         self.run_export("--session", "wanted", expected=1)
         self.assertEqual(self.codex.read_bytes(), before)
+
+    def run_reader(self, command, *options):
+        args = [sys.executable, export_all.reader.__file__, command, *options]
+        for name, home in self.homes.items():
+            args.extend([f"--{name}-home", str(home)])
+        return subprocess.run(args, capture_output=True, text=True, check=True)
+
+    def test_list_and_read_share_alias_and_discovery_privacy(self):
+        self.link("wanted", "shared")
+        self.link("withheld", "shared")
+        self.link("unselected-missing", "absent")
+        for name in ("broken-a", "broken-b"):
+            (self.homes["paseo"] / "agents" / (name + ".json")).write_text("{")
+        self.write(self.homes["codex"] / "archived_sessions" / "shared.jsonl", self.row)
+        options = ("--source", "paseo", "--session", "wanted")
+        listing = self.run_reader("list", *options)
+        events = self.run_reader("read", *options)
+        inventory = json.loads(listing.stdout)
+        self.assertEqual(len(inventory["sessions"]), 2)
+        self.assertEqual(set(inventory["sources"]), {"codex", "paseo", "multica"})
+        self.assertEqual(inventory["missing"], [])
+        self.assertEqual(len(events.stdout.splitlines()), 1)
+        event = json.loads(events.stdout)
+        self.assertEqual([p["agent_id"] for p in event["paseo"]], ["wanted"])
+        self.assertEqual(event["provenance"]["byte_end"], self.codex.stat().st_size)
+        for result in (listing, events):
+            for name in ("withheld", "unselected-missing", "broken-a", "broken-b"):
+                self.assertNotIn(name, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stderr)["issues"],
+                             [{"status": "invalid_paseo_metadata", "count": 2}])
+
+    def test_filtered_read_keeps_selected_parse_diagnostics(self):
+        self.link("wanted", "shared")
+        self.write(self.codex.with_name("skip.jsonl"), self.row)
+        with self.codex.open("ab") as stream:
+            stream.write(b"broken\n")
+        result = self.run_reader("read", "--session", "wanted")
+        self.assertEqual(json.loads(result.stderr)["issues"], [
+            {"path": str(self.codex.resolve()), "line": 2, "status": "invalid_json_record"}
+        ])
+        self.assertNotIn("skip.jsonl", result.stdout + result.stderr)
+
+    def test_provider_listing_does_not_scan_other_native_folders(self):
+        reader = export_all.reader
+        args = ["session-reader", "list", "--source", "codex"]
+        for name, home in self.homes.items():
+            args.extend([f"--{name}-home", str(home)])
+        original = Path.rglob
+        scanned = []
+
+        def trace(path, *args, **kwargs):
+            scanned.append(path)
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "rglob", trace), patch.object(sys, "argv", args), \
+             patch("sys.stdout", io.StringIO()) as output, patch("sys.stderr", io.StringIO()):
+            self.assertEqual(reader.main(), 0)
+        self.assertNotIn(self.claude.parents[1].resolve(), scanned)
+        self.assertIn(self.codex.parent.resolve(), scanned)
+        self.assertNotIn("claude", json.loads(output.getvalue())["sources"])
+
+    def test_api_filters_do_not_mutate_a_reusable_inventory(self):
+        reader = export_all.reader
+        self.link("first-alias", "shared")
+        self.link("second-alias", "shared")
+        inventory = reader.discover(self.homes)
+        before = json.dumps(inventory)
+        ids = set()
+        for alias in ("first-alias", "second-alias", "shared"):
+            out = io.StringIO()
+            args = argparse.Namespace(source="codex", session=[alias], since=None, until=None,
+                                      limit=0)
+            reader.extract(inventory, args, out)
+            event = json.loads(out.getvalue())
+            ids.add(event["event_id"])
+            links = sorted(link["agent_id"] for link in event["paseo"])
+            self.assertEqual(links, ["first-alias", "second-alias"] if alias == "shared" else [alias])
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(json.dumps(inventory), before)
 
     def test_claude_selection_does_not_use_codex_title_for_same_id(self):
         with sqlite3.connect(self.homes["codex"] / "state_1.sqlite") as db:

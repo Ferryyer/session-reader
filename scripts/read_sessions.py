@@ -200,11 +200,41 @@ def selected(session, args):
     return not args.session or bool(ids.intersection(args.session))
 
 
+def select_inventory(inventory, source, sessions):
+    """Restrict both extracted events and the index saved alongside them."""
+    if source == "all" and not sessions:
+        return inventory
+    inventory = dict(inventory)
+    selection = argparse.Namespace(source=source, session=set(sessions or ()))
+    providers = {"multica"}
+    for key in ("sessions", "missing"):
+        matches = []
+        for item in inventory[key]:
+            if not selected(item, selection):
+                continue
+            links = item["paseo"]
+            if sessions and item["session_id"] not in selection.session:
+                links = [link for link in links if link["agent_id"] in selection.session]
+            if links:
+                providers.add("paseo")
+            providers.add(item["provider"])
+            matches.append({**item, "paseo": links})
+        inventory[key] = matches
+    inventory["sources"] = {k: v for k, v in inventory["sources"].items() if k in providers}
+    # Discovery failures may not have a session ID. Keep counts without saving
+    # paths from unrelated sessions or malformed agent files.
+    counts = Counter()
+    for issue in inventory["issues"]:
+        counts[issue["status"]] += issue.get("count", 1)
+    inventory["issues"] = [{"status": status, "count": n} for status, n in counts.items()]
+    return inventory
+
+
 def extract(inventory, args, out):
+    inventory = select_inventory(inventory, args.source, args.session)
     counts, issues, seen = Counter(), list(inventory["issues"]), set()
     limit_reached = False
-    sessions = [s for s in inventory["sessions"] if selected(s, args)]
-    missing = [s for s in inventory["missing"] if selected(s, args)]
+    sessions, missing = inventory["sessions"], inventory["missing"]
     for session in sessions:
         path = Path(session["path"])
         try:
@@ -318,15 +348,14 @@ def main():
         output = args.output.expanduser().resolve()
         if any(output == root or root in output.parents for root in homes.values()):
             parser.error("output must be outside all source directories")
-    inventory = discover(homes)
+    inventory = discover(homes, source=args.source)
     out = sys.stdout
     try:
         if args.output:
             output.parent.mkdir(parents=True, exist_ok=True)
             out = os.fdopen(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8")
         if args.command == "list":
-            inventory["sessions"] = [s for s in inventory["sessions"] if selected(s, args)]
-            inventory["missing"] = [s for s in inventory["missing"] if selected(s, args)]
+            inventory = select_inventory(inventory, args.source, args.session)
             json.dump(inventory, out, ensure_ascii=False, indent=2)
             out.write("\n")
             summary = {"transcripts": len(inventory["sessions"]), "missing": len(inventory["missing"]),
