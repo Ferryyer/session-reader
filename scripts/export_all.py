@@ -26,8 +26,11 @@ def new_file(path):
                      "w", encoding="utf-8")
 
 
-def export(root, homes, mask_contact=False, tz_name=None, lang="zh", *, source="all", sessions=()):
+def export(root, homes, mask_contact=False, tz_name=None, lang="zh", *,
+           source="all", sessions=(), rollouts=()):
     """Export matching native transcripts together, including archived copies."""
+    if rollouts and (sessions or source == "claude"):
+        raise ValueError("Select Codex rollouts separately from session or Claude filters")
     markdown.resolve_tz(tz_name)
     root = root.expanduser().resolve()
     homes = {key: path.expanduser().resolve() for key, path in homes.items()}
@@ -39,17 +42,18 @@ def export(root, homes, mask_contact=False, tz_name=None, lang="zh", *, source="
         with new_file(path) as handle:
             json.dump(value, handle, ensure_ascii=False, indent=2)
 
-    inventory = select_inventory(reader.discover(homes, source=source), source, sessions)
+    discovered = reader.discover(homes, source="codex" if rollouts else source)
+    inventory = select_inventory(discovered, source, sessions, rollouts)
     inventory["snapshot_at"] = datetime.now(timezone.utc).isoformat()
     save(root / "inventory.json", inventory)
 
     titles = {}
-    codex_ids = {s["session_id"] for s in inventory["sessions"] if s["provider"] == "codex"}
+    codex_ids = {s["thread_id"] for s in inventory["sessions"] if s["provider"] == "codex"}
     if codex_ids:
         for path in sorted(homes["codex"].glob("state_*.sqlite"), reverse=True):
             try:
                 with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
-                    if sessions:
+                    if sessions or rollouts:
                         for sid in codex_ids - titles.keys():
                             row = conn.execute("select title from threads where id = ?", (sid,)).fetchone()
                             if row and row[0]:
@@ -69,6 +73,9 @@ def export(root, homes, mask_contact=False, tz_name=None, lang="zh", *, source="
     if groups:
         (root / "sessions").mkdir(mode=0o700)
     for number, ((provider, sid), items) in enumerate(groups.items(), 1):
+        thread = items[0].get("thread_id", sid)
+        if any(item.get("thread_id", sid) != thread for item in items):
+            raise ValueError("A Codex rollout ID maps to conflicting thread IDs")
         folder = root / "sessions" / f"{provider}-{sid}"
         folder.mkdir(mode=0o700)
         args = argparse.Namespace(source=provider, session=[sid], since=None, until=None, limit=0)
@@ -92,7 +99,7 @@ def export(root, homes, mask_contact=False, tz_name=None, lang="zh", *, source="
             number=number,
             provider=provider,
             session_id=sid,
-            title=titles.get(sid, sid) if provider == "codex" else sid,
+            title=titles.get(thread, sid) if provider == "codex" else sid,
             events=result["events"],
             counts=result["counts"],
             folder=str(folder),
@@ -101,6 +108,8 @@ def export(root, homes, mask_contact=False, tz_name=None, lang="zh", *, source="
             snapshot_sizes={x["path"]: x["size_bytes"] for x in items},
             issues=result["issues"],
         )
+        if provider == "codex":
+            record.update(thread_id=thread, rollout_id=sid)
         manifest.append(record)
         print(json.dumps(dict(number=number, total=len(groups), events=result["events"])), flush=True)
 
@@ -131,9 +140,12 @@ def export(root, homes, mask_contact=False, tz_name=None, lang="zh", *, source="
     if sessions:
         unmatched = set(sessions)
         for item in inventory["sessions"]:
-            unmatched.discard(item["session_id"])
+            unmatched.difference_update(reader.native_ids(item))
             unmatched.difference_update(link["agent_id"] for link in item["paseo"])
         result["unmatched_session_ids"] = sorted(unmatched)
+    if rollouts:
+        found = {item["rollout_id"] for item in inventory["sessions"]}
+        result["unmatched_rollout_ids"] = sorted(set(rollouts) - found)
     save(root / "run-summary.json", result)
     return result
 
@@ -162,11 +174,16 @@ def main():
         default="all",
         help="restrict export to a provider or to Paseo-linked sessions",
     )
-    parser.add_argument(
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
         "--session",
         action="append",
         default=[],
-        help="native session ID or Paseo agent ID (repeat to include multiple sessions)",
+        help="thread ID (all versions), transcript ID or Paseo agent ID (repeatable)",
+    )
+    selection.add_argument(
+        "--rollout", action="append", default=[],
+        help="exact physical Codex rollout ID, excluding other versions (repeatable)",
     )
     parser.add_argument(
         "--mask-contact",
@@ -196,6 +213,8 @@ def main():
             help=f"override {key} home directory (env: {env}, default: {default})",
         )
     args = parser.parse_args()
+    if args.rollout and args.source == "claude":
+        parser.error("--rollout selects Codex files")
     os.umask(0o077)
     homes = {
         key: getattr(args, f"{key}_home").expanduser().resolve()
@@ -210,9 +229,10 @@ def main():
             lang=args.lang,
             source=args.source,
             sessions=args.session,
+            rollouts=args.rollout,
         )
         print(json.dumps(result, ensure_ascii=False))
-        if (args.session or args.source != "all") and not result["sessions"]:
+        if (args.session or args.rollout or args.source != "all") and not result["sessions"]:
             return 2
         return 0
     except (OSError, ValueError) as exc:
