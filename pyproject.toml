@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "session-reader"
-version = "0.3.0"
+version = "0.3.1"
 description = "Read-only local agent transcript discovery, normalization, and Markdown rendering for Codex, Claude Code, and Paseo."
 readme = "README.md"
 license = "MIT"

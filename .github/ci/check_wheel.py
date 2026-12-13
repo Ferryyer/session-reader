@@ -81,6 +81,26 @@ def main():
         assert "Reviewed" in cleaned and "Demo answer" not in cleaned
         run("session-render", events, "clean.md", expected=1)
         assert (root / "clean.md").read_text(encoding="utf-8") == cleaned
+        mixed = {"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [
+                {"type": "text", "text": []},
+                {"type": "image", "url": " DaTa:application/octet-stream,omit-this"},
+                {"type": "text", "text": "kept"},
+            ],
+        }}
+        (logs / "mixed.jsonl").write_bytes(
+            b"bad line\n" + (json.dumps(mixed) + "\n" + json.dumps(row) + "\n").encode()
+        )
+        run("session-export", "mixed-out", "--session", "mixed", "--lang", "en")
+        folder = root / "mixed-out" / "sessions" / "codex-mixed"
+        summary = json.loads((folder / "read-summary.json").read_text(encoding="utf-8"))
+        assert summary["events"] == 2
+        assert [issue["status"] for issue in summary["issues"]] == [
+            "invalid_json_record", "invalid_event_shape",
+        ]
+        for name in ("events.jsonl", "01-expanded.md"):
+            output = (folder / name).read_text(encoding="utf-8")
+            assert "kept" in output and "Demo answer" in output and "omit-this" not in output
         if sys.version_info >= (3, 14):
             from compression import zstd
             packed = zstd.compress((json.dumps(row) + "\n").encode())

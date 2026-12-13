@@ -84,6 +84,7 @@ python3 scripts/remove_defensive.py \
 | `history_prefix_not_included` 或 `thread_id_mismatch` | 历史前段另存或文件头与线程标识冲突。说明缺口，勿把结果当作完整历史。只按用户授权的范围读取，禁止沿引用自动扩大范围。 |
 | `read_sessions.py read` 退出码 `2` | 过滤条件命中 `0` 条可提取事件；核查 `--since`/`--until` 时区偏移、`--source` 范围，或查阅 [providers-and-schema.md](references/providers-and-schema.md#来源解析细则) 排查仅含旧式 `event_msg` 的日志，禁止据此断言“该时段无工作”。 |
 | `zstd_unavailable`（清单或读取） | 读取 Codex 压缩文件时使用带标准库 `compression.zstd` 的 Python 3.14+，禁止在源目录解压。 |
+| 有输出但 `issues` 非空 | 按文件与行号说明遗漏范围。`invalid_json_record` 表示整行被跳过，`invalid_event_shape` 可能保留同级有效块。即使退出码为 0 也要说明部分缺失。不要在聊天中回显原始损坏行。 |
 | 退出码 `1`（源读取或压缩错误） | 检查标准错误或 `run-summary.json` 的 `issues`。超出 64 MiB 的压缩源解压行会被跳过。标出未读取的内容，不把部分结果当作完整交付。压缩源的行号和偏移量以解压后为准。 |
 | 退出码 `1`（路径冲突或边界拒绝） | 目标路径已存在或落入源日志目录内；换用来源目录外的新时间戳路径，**严禁删除或覆盖已有导出**。 |
 | 退出码 `1`（`remove_defensive.py` 校验失败） | `before` 未唯一匹配、编辑区间重叠或触碰受保护代码块/引用/表格；缩小 `before` 上下文并重跑，禁止改用宽泛正则硬替。 |
