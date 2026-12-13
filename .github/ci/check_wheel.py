@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import sysconfig
 import tarfile
 import tempfile
@@ -80,6 +81,21 @@ def main():
         assert "Reviewed" in cleaned and "Demo answer" not in cleaned
         run("session-render", events, "clean.md", expected=1)
         assert (root / "clean.md").read_text(encoding="utf-8") == cleaned
+        if sys.version_info >= (3, 14):
+            from compression import zstd
+            packed = zstd.compress((json.dumps(row) + "\n").encode())
+            archived = root / "CODEX_HOME" / "archived_sessions"
+            archived.mkdir()
+            archive = archived / "cold.jsonl.zst"
+            archive.write_bytes(packed)
+            run("session-export", "cold-out", "--rollout", "cold", "--lang", "en")
+            folder = root / "cold-out" / "sessions" / "codex-cold"
+            cold = json.loads((folder / "events.jsonl").read_text(encoding="utf-8"))
+            assert cold["data"] == event["data"]
+            assert cold["provenance"]["byte_space"] == "decompressed"
+            assert cold["provenance"]["snapshot_size_bytes"] == len(packed)
+            assert "decompressed line 1" in (folder / "01-expanded.md").read_text(encoding="utf-8")
+            assert archive.read_bytes() == packed
         print(f"session-reader {dist.version}: verified all four installed commands")
 
 

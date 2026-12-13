@@ -160,6 +160,8 @@ def main():
             "  session-export ~/Documents/session-reader/2026-11-30\n"
             "  session-export ./export-run --lang en --tz UTC\n"
             "  session-export ./selected --source codex --session SESSION_ID\n\n"
+            "Codex .jsonl.zst reads require Python 3.14+ with compression.zstd.\n"
+            "An unreadable input or Zstandard error leaves a partial export and exits 1.\n"
             "A filtered export with no matching transcript writes an empty manifest and exits 2."
         ),
     )
@@ -232,6 +234,8 @@ def main():
             rollouts=args.rollout,
         )
         print(json.dumps(result, ensure_ascii=False))
+        if any(reader.has_read_error(item["issues"]) for item in result["issues"]):
+            return 1
         if (args.session or args.rollout or args.source != "all") and not result["sessions"]:
             return 2
         return 0

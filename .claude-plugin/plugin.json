@@ -1,7 +1,7 @@
 {
   "name": "session-reader",
   "description": "Read-only local agent transcript discovery, snapshot-bounded JSONL export, and traceable Markdown rendering for Codex, Claude Code, and Paseo.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": {
     "name": "Ferryyer"
   },
