@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -32,19 +33,67 @@ def instant(value):
     result = datetime.fromisoformat(normalized)
     if result.tzinfo is None:
         raise ValueError("timestamp must include timezone, e.g. +08:00")
-    return result.astimezone(timezone.utc)
+    try:
+        return result.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError("timestamp out of UTC range") from exc
+
+
+# Leave headroom for wrappers, recursive cleaning and JSON output on Python 3.9+.
+MAX_JSON_DEPTH = 128
+SURROGATE = re.compile(r"[\ud800-\udfff]")
+DATA_URI = re.compile(r"^[\s\ufeff]*data\s*:", re.I)
+
+
+def validate_json(value, depth=0):
+    """Require finite numbers, valid Unicode and a bounded tree before processing."""
+    if isinstance(value, str):
+        if not value.isascii() and SURROGATE.search(value):
+            raise ValueError("unpaired surrogate")
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non-finite number")
+    elif isinstance(value, (dict, list)):
+        if depth >= MAX_JSON_DEPTH:
+            raise ValueError("too many nested containers")
+        if isinstance(value, dict):
+            for key, child in value.items():
+                validate_json(key)
+                validate_json(child, depth + 1)
+        else:
+            for child in value:
+                validate_json(child, depth + 1)
+
+
+def checked_json(raw):
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8-sig")
+    value = json.loads(raw)
+    validate_json(value)
+    return value
+
+
+def block_type(value):
+    typ = value.get("type")
+    return typ.strip().casefold() if isinstance(typ, str) else None
+
+
+def is_reference(value):
+    return (isinstance(value, str) and value.isprintable() and bool(value.strip())
+            and not DATA_URI.match(value))
 
 
 def clean(value):
     """Exclude typed reasoning and binary media, without rewriting ordinary tool text."""
     if isinstance(value, dict):
-        typ = value.get("type")
-        if isinstance(typ, str) and typ in PRIVATE_BLOCKS:
+        typ = block_type(value)
+        if typ in PRIVATE_BLOCKS:
             return OMIT
-        if isinstance(typ, str) and typ in MEDIA:
-            refs = {k: v for k, v in value.items() if k in ("path", "file_id", "mime_type")}
+        if typ in MEDIA:
+            refs = {k: v for k, v in value.items()
+                    if k in ("path", "file_id", "mime_type") and is_reference(v)}
             url = value.get("url") or value.get("image_url")
-            if isinstance(url, str) and not url.startswith("data:"):
+            if is_reference(url):
                 refs["url"] = url
             return {"type": typ, "binary_omitted": True, **refs}
         out = {}
@@ -58,18 +107,36 @@ def clean(value):
     return value
 
 
-def text_content(content):
+TEXT_BLOCKS = ("text", "input_text", "output_text")
+
+
+def message_blocks(content, invalid):
     if isinstance(content, str):
-        return {"text": content}
+        yield {"type": "text", "text": content}
+        return
     if not isinstance(content, list):
-        return None
-    texts, attachments = [], []
+        invalid()
+        return
     for block in content:
-        if not isinstance(block, dict):
+        if not isinstance(block, dict) or not isinstance(block.get("type"), str):
+            invalid()
             continue
-        if block.get("type") in ("text", "input_text", "output_text"):
-            texts.append(block.get("text", ""))
-        elif block.get("type") in MEDIA:
+        if block["type"] in TEXT_BLOCKS and not isinstance(block.get("text"), str):
+            invalid()
+            continue
+        yield block
+
+
+def ignore_invalid():
+    """Allow standalone normalization without a file-level issue collector."""
+
+
+def text_content(content, invalid=ignore_invalid):
+    texts, attachments = [], []
+    for block in message_blocks(content, invalid):
+        if block["type"] in TEXT_BLOCKS:
+            texts.append(block["text"])
+        elif block_type(block) in MEDIA:
             attachments.append(clean(block))
     if not texts and not attachments:
         return None
@@ -160,10 +227,10 @@ def records(stream, path, issues, *, compressed=False):
             issues.append({"path": str(path), "line": line_no, "status": "incomplete_tail"})
             return
         try:
-            value = json.loads(raw)
+            value = checked_json(raw)
             if not isinstance(value, dict):
                 raise ValueError("record is not an object")
-        except (ValueError, UnicodeError):
+        except (ValueError, RecursionError):
             issues.append({"path": str(path), "line": line_no, "status": "invalid_json_record"})
             continue
         yield line_no, start, end, value
@@ -298,7 +365,7 @@ def discover(homes, *, source="all"):
     missing = []
     for path in sorted((homes["paseo"] / "agents").rglob("*.json")):
         try:
-            record = json.loads(path.read_text(encoding="utf-8"))
+            record = checked_json(path.read_bytes())
             persistence = record.get("persistence") or {}
             provider = persistence.get("provider") or record.get("provider")
             candidates = [persistence.get("sessionId"), persistence.get("nativeHandle")]
@@ -307,6 +374,8 @@ def discover(homes, *, source="all"):
                     "cwd": record.get("cwd"), "metadata_path": str(path)}
             if not isinstance(link["agent_id"], str) or not isinstance(provider, (str, type(None))):
                 raise ValueError("invalid Paseo identity")
+            if any(link[key] is not None and not isinstance(link[key], str) for key in ("title", "cwd")):
+                raise ValueError("invalid Paseo metadata")
             matched = []
             for sid in candidates:
                 for session in by_id.get((provider, sid), []):
@@ -318,30 +387,48 @@ def discover(homes, *, source="all"):
             else:
                 missing.append({"provider": provider, "session_id": candidates[0] if candidates else None,
                                 "status": "missing_transcript", "paseo": [link]})
-        except (OSError, ValueError, AttributeError, TypeError) as exc:
+        except (OSError, ValueError, AttributeError, TypeError, RecursionError) as exc:
             issues.append({"path": str(path), "status": "invalid_paseo_metadata", "error": type(exc).__name__})
     sources = {key: {"root": str(root), "exists": root.is_dir()} for key, root in homes.items()}
     sources["multica"] = {"status": "not_configured", "reason": "Remote adapter not implemented; deployment access not configured."}
     return {"schema_version": 1, "sources": sources, "sessions": sessions, "missing": missing, "issues": issues}
 
 
-def normalize(provider, row):
+def nested_metadata(fields, *keys):
+    """Never forward whole objects through fields expected to be scalar identifiers."""
+    return any(isinstance(fields.get(key), (dict, list)) for key in keys)
+
+
+def normalize(provider, row, invalid=ignore_invalid):
+    if isinstance(row.get("timestamp"), (dict, list)):
+        invalid()
+        return
     if provider == "codex":
         if row.get("type") != "response_item":
             return
-        item = row.get("payload") or {}
+        item = row.get("payload")
+        if (not isinstance(item, dict) or not isinstance(item.get("type"), str)
+                or nested_metadata(item, "id", "name", "namespace", "call_id")):
+            invalid()
+            return
         typ = item.get("type")
+        if typ == "message" and not isinstance(item.get("role"), str):
+            invalid()
+            return
         if typ == "message" and item.get("role") in ("user", "assistant"):
-            data = text_content(item.get("content"))
+            data = text_content(item.get("content"), invalid)
             if data is not None:
                 yield ("user_input" if item["role"] == "user" else "assistant_output"), data, item.get("id")
         elif typ in ("function_call", "custom_tool_call"):
             value = item.get("arguments", item.get("input"))
             if typ == "function_call" and isinstance(value, str):
                 try:
-                    value = json.loads(value)
-                except ValueError:
-                    pass
+                    value = checked_json(value)
+                except json.JSONDecodeError:
+                    pass  # Preserve ordinary tool text.
+                except (ValueError, RecursionError):
+                    invalid()
+                    return
             yield "tool_call", {"name": item.get("name"), "namespace": item.get("namespace"),
                                 "call_id": item.get("call_id"), "input": tool_content(value)}, item.get("id")
         elif typ in ("function_call_output", "custom_tool_call_output"):
@@ -349,22 +436,24 @@ def normalize(provider, row):
                                   "output": tool_content(item.get("output"))}, item.get("id")
     elif provider == "claude" and row.get("type") in ("user", "assistant"):
         role = row["type"]
-        message = row.get("message") or {}
-        content = message.get("content", [])
-        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
-        if not isinstance(blocks, list):
+        message = row.get("message")
+        if not isinstance(message, dict) or nested_metadata(row, "uuid", "sessionId"):
+            invalid()
             return
-        for block in blocks:
-            if not isinstance(block, dict):
-                continue
+        for block in message_blocks(message.get("content"), invalid):
             typ = block.get("type")
+            if typ in ("tool_use", "tool_result") and nested_metadata(
+                block, "name", "id", "tool_use_id", "is_error"
+            ):
+                invalid()
+                continue
             if typ == "tool_use":
                 yield "tool_call", {"name": block.get("name"), "call_id": block.get("id"),
                                     "input": tool_content(block.get("input"))}, row.get("uuid")
             elif typ == "tool_result":
                 yield "tool_result", {"call_id": block.get("tool_use_id"), "output": tool_content(block.get("content")),
                                       "is_error": block.get("is_error", False)}, row.get("uuid")
-            elif typ in ("text", "input_text", "output_text") or typ in MEDIA:
+            elif typ in TEXT_BLOCKS or block_type(block) in MEDIA:
                 data = text_content([block])
                 if data is not None:
                     yield ("user_input" if role == "user" else "assistant_output"), data, row.get("uuid")
@@ -433,7 +522,13 @@ def extract(inventory, args, out):
                     issues.append({"path": str(path), "line": line,
                                    "status": "history_prefix_not_included"})
             timestamp = row.get("timestamp")
-            for index, (kind, data, native_id) in enumerate(normalize(session["provider"], row)):
+
+            def invalid(path=path, line=line):
+                issue = {"path": str(path), "line": line, "status": "invalid_event_shape"}
+                if not issues or issues[-1] != issue:
+                    issues.append(issue)
+
+            for index, (kind, data, native_id) in enumerate(normalize(session["provider"], row, invalid)):
                 if args.since or args.until:
                     try:
                         when = instant(timestamp)

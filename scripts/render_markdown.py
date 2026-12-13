@@ -11,6 +11,11 @@ import sys
 import tempfile
 from zoneinfo import ZoneInfo
 
+if __package__:
+    from .read_sessions import checked_json
+else:
+    from read_sessions import checked_json
+
 LOCALE = {
     "zh": {
         "title": "# 会话记录 · Markdown 展开版\n",
@@ -87,7 +92,7 @@ def format_timestamp(stamp, tz=None, unknown="时间未知"):
         if len(offset) == 5:
             offset = f"{offset[:3]}:{offset[3:]}"
         return f"{local_dt:%Y-%m-%d %H:%M:%S} {offset}".strip()
-    except (ValueError, OSError):
+    except (ValueError, OSError, OverflowError):
         return stamp
 
 
@@ -97,8 +102,8 @@ def expand(value, depth=0):
         return json.dumps(value, ensure_ascii=False, indent=2)
     if isinstance(value, str):
         try:
-            decoded = json.loads(value)
-        except ValueError:
+            decoded = checked_json(value)
+        except (ValueError, RecursionError):
             return value
         if isinstance(decoded, (dict, list)):
             return expand(decoded, depth + 1)

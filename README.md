@@ -30,6 +30,12 @@ selected/
 
 ---
 
+**Upgrading to 0.3.1** — If you plan to share an old export, regenerate it from the original
+logs into a new directory and review it first. Earlier versions could retain mixed-case
+`data:` references or nested objects in media fields. Plain text, URLs, identifiers and
+tool output can still be sensitive.
+旧版可能保留大小写混写的内嵌媒体或异常引用。分享前请用新版从原日志导出到新目录并人工核对。
+
 ## Features
 
 - **Zero third-party dependencies**: Pure Python 3.9+ standard library (`json`, `sqlite3`, `pathlib`, `zoneinfo`, `hashlib`, `argparse`).
@@ -47,7 +53,7 @@ selected/
 - **Strictly read-only on source data**: Never modifies source transcripts, SQLite databases (opened with `?mode=ro`), or application directories. Historical commands and tool calls are treated purely as data and never executed.
 - **Output isolation & strict permissions**: Refuses to write inside the configured source directories (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `PASEO_HOME`) or replace an existing output. Export directories use `0700` and files use `0600` on POSIX. The standalone Markdown commands stage their output beside the destination and publish it only after rendering succeeds. Use a filesystem that supports hard links on POSIX.
 - **Snapshot-bounded reads**: Reads only up to each file's discovered `size_bytes` boundary; incomplete trailing lines from active sessions are safely deferred and reported as `incomplete_tail` without crashing or reading partial JSON.
-- **Private & binary filtering**: Excludes `thinking`, `redacted_thinking`, and `reasoning` blocks. Omits binary image/audio payloads (`binary_omitted: true`) while preserving non-`data:` references (`path`, `file_id`, `mime_type`, `url`).
+- **Private & binary filtering**: Excludes `thinking`, `redacted_thinking`, and `reasoning` blocks. Recognized media blocks keep only printable string references (`path`, `file_id`, `mime_type`, `url`) and `binary_omitted: true`. Checks for `data:` ignore scheme case and leading whitespace. Free-form text and opaque tool strings can contain arbitrary data.
 - **Optional display masking**: Pass `--mask-contact` to `session-render` or `session-export` to mask email addresses and short device-code patterns (`XXXX-XXXXX`) in the rendered Markdown copy.
 
 ---
@@ -68,7 +74,7 @@ if needed. Verify the downloaded file against the same release's `SHA256SUMS` fi
 安装前请用同一版本附带的 `SHA256SUMS` 核对摘要。安装 wheel 无需下载运行时依赖。
 
 ```sh
-python3 -m pip install --no-index --no-deps ./session_reader-0.3.0-py3-none-any.whl
+python3 -m pip install --no-index --no-deps ./session_reader-0.3.1-py3-none-any.whl
 ```
 
 This registers four CLI commands:
@@ -142,6 +148,21 @@ The same commands handle `.jsonl.zst` in Codex `sessions/` and `archived_session
 - **Check exit status and issues.** A source I/O error, missing decoder, damaged frame or compressed log record over 64 MiB after decompression (including the newline) makes `read` and `session-export` exit 1. Other selected files can still be read. Keep any partial results separate. Check stderr or `run-summary.json` before relying on the export. Use a fresh output path for a retry.
 - Codex 两个目录中的 `.jsonl.zst` 都可列出。同目录同名时优先读取普通 `.jsonl`。仅按需流式解压，不在源目录写入副本。快照大小取磁盘上的压缩字节数，行号和字节区间以解压后的内容为准。
 - 缺少解码模块、压缩帧截断或损坏、单行解压后超过 64 MiB（含换行）或源文件读失败时，读取和批量导出均返回 1。超长行按块跳过，后续正常记录仍可导出。请核查标准错误或 `run-summary.json`，保留部分结果并换新路径重试。
+
+### Check partial exports · 核对缺失记录
+
+Inspect `issues` in each `read-summary.json` or the JSON summary on standard error from
+`session-reader read`. A successful exit can still include warnings. Line numbers start at 1.
+
+| Warning | What was read |
+| --- | --- |
+| `invalid_json_record` | The reader skipped the line. Records must be UTF-8 JSON objects with finite numbers, valid Unicode and at most 128 nested objects or arrays, counting the root. |
+| `invalid_event_shape` | A recognized message or tool event had invalid fields. The reader skips broken events or blocks, keeps valid sibling blocks and reports the source line once. |
+| `incomplete_tail` | The snapshot ended before a newline. Retry with a new output path after the writer finishes. |
+
+以上告警不会单独触发读取错误退出码。请检查每份 `read-summary.json` 的 `issues`。
+损坏的 JSON 行会跳过，嵌套上限为 128 层（含根对象）。消息部分字段异常时，保留有效的同级内容块。
+未写完的尾行留待下次读取。普通工具字符串仍按原文保留，联系方式遮盖只作用于 Markdown 正文。
 
 ### Export all sessions (including unarchived & active)
 
