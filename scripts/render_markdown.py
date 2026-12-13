@@ -20,6 +20,7 @@ LOCALE = {
         "subtitle": "逐条展开用户输入、助手输出和工具事件，保留原始行链接。\n",
         "masked": "展示处理：邮箱和匹配格式的短期设备码以占位符替换。\n",
         "unknown_time": "时间未知",
+        "compressed": "[{provider} 压缩文件](<{path}>) · 解压后第 {line} 行 · 事件 `{event_id}`\n",
         "source": "来源：[{provider} 原始行 {line}](<{path}:{line}>) · 事件 `{event_id}`\n",
         "tool": "工具：`{name}` · 调用标识：`{call_id}`\n",
         "call_id": "调用标识：`{call_id}`\n",
@@ -42,6 +43,7 @@ LOCALE = {
         "subtitle": "Full chronological transcript of user inputs, assistant outputs, and tool events with source line links.\n",
         "masked": "Display masking: email addresses and matching short device codes replaced with placeholders.\n",
         "unknown_time": "unknown time",
+        "compressed": "[{provider} archive](<{path}>) · decompressed line {line} · event `{event_id}`\n",
         "source": "Source: [{provider} line {line}](<{path}:{line}>) · event `{event_id}`\n",
         "tool": "Tool: `{name}` · call ID: `{call_id}`\n",
         "call_id": "Call ID: `{call_id}`\n",
@@ -141,7 +143,8 @@ def iter_render(events, input_path, mask_contact=False, event_count=None, tz_nam
         kind, data = event["kind"], event["data"]
         label = strings["labels"].get(kind, kind)
         yield f"## {number:03d} · {label} · {stamp}\n"
-        yield strings["source"].format(
+        reference = "compressed" if source.get("byte_space") == "decompressed" else "source"
+        yield strings[reference].format(
             provider=event["provider"],
             line=source["line"],
             path=source["path"],

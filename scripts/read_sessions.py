@@ -4,10 +4,12 @@ import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 UUID_TEXT = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
@@ -82,24 +84,117 @@ def tool_content(value):
     return None if result is OMIT else result
 
 
+# Bound each decompressed record as well as total physical bytes read.
+MAX_ZSTD_LINE = 64 * 1024 * 1024
+READ_ERRORS = {"read_failed", "zstd_unavailable", "zstd_truncated", "zstd_invalid",
+               "zstd_record_too_large"}
+
+
+def zstd_module():
+    if sys.version_info >= (3, 14):
+        try:
+            from compression import zstd
+            return zstd
+        except ImportError:
+            pass  # CPython builds can omit the optional compression module.
+    return None
+
+
+class Snapshot(io.RawIOBase):
+    """Limit physical reads, including any read-ahead by a decoder or buffer."""
+
+    def __init__(self, source, size):
+        super().__init__()
+        self.source = source
+        self.remaining = size
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if not self.remaining or not buffer:
+            return 0
+        count = self.source.readinto(memoryview(buffer)[:self.remaining])
+        if not count:
+            raise OSError("source shorter than snapshot")
+        self.remaining -= count
+        return count
+
+
+def zstd_line(stream):
+    """Return the record and its logical length, draining oversize lines in chunks."""
+    chunk = stream.readline(65536)
+    if not chunk or (len(chunk) <= MAX_ZSTD_LINE and chunk.endswith(b"\n")):
+        return chunk, len(chunk)
+    data = bytearray()
+    length = 0
+    while chunk:
+        length += len(chunk)
+        if length > MAX_ZSTD_LINE:
+            data = None
+        else:
+            data.extend(chunk)
+        if chunk.endswith(b"\n"):
+            break
+        chunk = stream.readline(65536)
+    return data, length
+
+
+def records(stream, path, issues, *, compressed=False):
+    line_no = end = 0
+    while True:
+        if compressed:
+            raw, length = zstd_line(stream)
+        else:
+            raw = stream.readline()
+            length = len(raw)
+        if not length:
+            return
+        start = end
+        end += length
+        line_no += 1
+        if raw is None:
+            issues.append({"path": str(path), "line": line_no, "status": "zstd_record_too_large"})
+            continue
+        if not raw.endswith(b"\n"):
+            issues.append({"path": str(path), "line": line_no, "status": "incomplete_tail"})
+            return
+        try:
+            value = json.loads(raw)
+            if not isinstance(value, dict):
+                raise ValueError("record is not an object")
+        except (ValueError, UnicodeError):
+            issues.append({"path": str(path), "line": line_no, "status": "invalid_json_record"})
+            continue
+        yield line_no, start, end, value
+
+
 def rows(path, size, issues):
-    with path.open("rb") as stream:
-        line_no = 0
-        while stream.tell() < size:
-            start = stream.tell()
-            raw = stream.readline(size - start)
-            line_no += 1
-            if not raw.endswith(b"\n"):
-                issues.append({"path": str(path), "line": line_no, "status": "incomplete_tail"})
-                break
+    compressed = path.name.endswith(".jsonl.zst")
+    if compressed:
+        zstd = zstd_module()
+        if zstd is None:
+            issues.append({"path": str(path), "status": "zstd_unavailable",
+                           "requires": "Python 3.14+ with compression.zstd"})
+            return
+    try:
+        with path.open("rb", buffering=0) as source, io.BufferedReader(Snapshot(source, size)) as stream:
+            if not compressed:
+                yield from records(stream, path, issues)
+                return
             try:
-                value = json.loads(raw)
-                if not isinstance(value, dict):
-                    raise ValueError("record is not an object")
-            except (ValueError, UnicodeError):
-                issues.append({"path": str(path), "line": line_no, "status": "invalid_json_record"})
-                continue
-            yield line_no, start, stream.tell(), value
+                with zstd.ZstdFile(stream, "rb") as decoded:
+                    yield from records(decoded, path, issues, compressed=True)
+            except EOFError:
+                issues.append({"path": str(path), "status": "zstd_truncated"})
+            except zstd.ZstdError:
+                issues.append({"path": str(path), "status": "zstd_invalid"})
+    except OSError as exc:
+        issues.append({"path": str(path), "status": "read_failed", "error": type(exc).__name__})
+
+
+def has_read_error(issues):
+    return any(issue["status"] in READ_ERRORS for issue in issues)
 
 
 def transcript_ids(provider, stem):
@@ -166,14 +261,34 @@ def discover(homes, *, source="all"):
         if source not in ("all", "paseo", provider):
             continue
         for folder in folders:
-            for path in sorted((homes[provider] / folder).rglob("*.jsonl")):
+            # A plain file sorts before its compressed sibling. Prefer it only
+            # within that directory, preserving distinct active/archive copies.
+            plain = set()
+            pattern = "*.jsonl*" if provider == "codex" else "*.jsonl"
+            for path in sorted((homes[provider] / folder).rglob(pattern)):
+                compressed = provider == "codex" and path.name.endswith(".jsonl.zst")
+                if not compressed and not path.name.endswith(".jsonl"):
+                    continue
+                base = path.with_suffix("") if compressed else path
+                if base in plain:
+                    continue
                 try:
-                    stat = path.stat()
-                    ids = transcript_ids(provider, path.stem)
-                    sessions.append({"provider": provider, **ids, "path": str(path),
-                                     "size_bytes": stat.st_size, "archived": folder == "archived_sessions" if provider == "codex" else None,
-                                     "modified_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
-                                     "status": "available", "paseo": []})
+                    info = path.stat()
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    ids = transcript_ids(provider, base.stem)
+                    item = {"provider": provider, **ids, "path": str(path),
+                            "size_bytes": info.st_size,
+                            "archived": folder == "archived_sessions" if provider == "codex" else None,
+                            "modified_at": datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(),
+                            "status": "available", "paseo": []}
+                    if compressed:
+                        item["compression"] = "zstd"
+                        if zstd_module() is None:
+                            item["status"] = "zstd_unavailable"
+                    else:
+                        plain.add(base)
+                    sessions.append(item)
                 except OSError as exc:
                     issues.append({"path": str(path), "status": "stat_failed", "error": type(exc).__name__})
     by_id = {}
@@ -304,58 +419,57 @@ def extract(inventory, args, out):
     for session in sessions:
         path = Path(session["path"])
         lineage = {}
-        try:
-            for line, start, end, row in rows(path, session["size_bytes"], issues):
-                if line == 1 and session["provider"] == "codex" and row.get("type") == "session_meta":
-                    payload = row.get("payload")
-                    declared = payload.get("id") if isinstance(payload, dict) else None
-                    thread = session.get("thread_id")
-                    if (thread and UUID.fullmatch(thread) and isinstance(declared, str)
-                            and UUID.fullmatch(declared) and declared.lower() != thread.lower()):
-                        issues.append({"path": str(path), "line": line, "status": "thread_id_mismatch"})
-                        break
-                    lineage = codex_lineage(payload)
-                    if isinstance(payload, dict) and payload.get("history_base") is not None:
-                        issues.append({"path": str(path), "line": line,
-                                       "status": "history_prefix_not_included"})
-                timestamp = row.get("timestamp")
-                for index, (kind, data, native_id) in enumerate(normalize(session["provider"], row)):
-                    if args.since or args.until:
-                        try:
-                            when = instant(timestamp)
-                        except (ValueError, TypeError, AttributeError):
-                            issues.append({"path": str(path), "line": line, "status": "missing_or_invalid_timestamp"})
-                            break
-                        if (args.since and when < args.since) or (args.until and when >= args.until):
-                            continue
-                    identity = [session["provider"], session["session_id"], native_id or line, index,
-                                kind, timestamp, data]
-                    event_id = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-                    if event_id in seen:
-                        continue
-                    if args.limit and sum(counts.values()) >= args.limit:
-                        limit_reached = True
-                        break
-                    seen.add(event_id)
-                    event = {"schema_version": 1, "event_id": event_id, "provider": session["provider"],
-                             "session_id": session["session_id"], "native_session_id": row.get("sessionId", session["session_id"]),
-                             "timestamp": timestamp, "kind": kind, "data": data,
-                             "paseo": session["paseo"], "provenance": {"path": str(path), "line": line,
-                             "byte_start": start, "byte_end": end, "snapshot_size_bytes": session["size_bytes"],
-                             "record_id": native_id, "block_index": index, "archived": session["archived"]}}
-                    if session["provider"] == "codex":
-                        event["native_session_id"] = session.get("thread_id", session["session_id"])
-                        if lineage:
-                            event["codex_lineage"] = lineage
-                        ordinal = row.get("ordinal")
-                        if type(ordinal) is int and ordinal >= 0:
-                            event["provenance"]["ordinal"] = ordinal
-                    out.write(json.dumps(event, ensure_ascii=False) + "\n")
-                    counts[kind] += 1
-                if limit_reached:
+        for line, start, end, row in rows(path, session["size_bytes"], issues):
+            if line == 1 and session["provider"] == "codex" and row.get("type") == "session_meta":
+                payload = row.get("payload")
+                declared = payload.get("id") if isinstance(payload, dict) else None
+                thread = session.get("thread_id")
+                if (thread and UUID.fullmatch(thread) and isinstance(declared, str)
+                        and UUID.fullmatch(declared) and declared.lower() != thread.lower()):
+                    issues.append({"path": str(path), "line": line, "status": "thread_id_mismatch"})
                     break
-        except OSError as exc:
-            issues.append({"path": str(path), "status": "read_failed", "error": type(exc).__name__})
+                lineage = codex_lineage(payload)
+                if isinstance(payload, dict) and payload.get("history_base") is not None:
+                    issues.append({"path": str(path), "line": line,
+                                   "status": "history_prefix_not_included"})
+            timestamp = row.get("timestamp")
+            for index, (kind, data, native_id) in enumerate(normalize(session["provider"], row)):
+                if args.since or args.until:
+                    try:
+                        when = instant(timestamp)
+                    except (ValueError, TypeError, AttributeError):
+                        issues.append({"path": str(path), "line": line, "status": "missing_or_invalid_timestamp"})
+                        break
+                    if (args.since and when < args.since) or (args.until and when >= args.until):
+                        continue
+                identity = [session["provider"], session["session_id"], native_id or line, index,
+                            kind, timestamp, data]
+                event_id = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                if event_id in seen:
+                    continue
+                if args.limit and sum(counts.values()) >= args.limit:
+                    limit_reached = True
+                    break
+                seen.add(event_id)
+                event = {"schema_version": 1, "event_id": event_id, "provider": session["provider"],
+                         "session_id": session["session_id"], "native_session_id": row.get("sessionId", session["session_id"]),
+                         "timestamp": timestamp, "kind": kind, "data": data,
+                         "paseo": session["paseo"], "provenance": {"path": str(path), "line": line,
+                         "byte_start": start, "byte_end": end, "snapshot_size_bytes": session["size_bytes"],
+                         "record_id": native_id, "block_index": index, "archived": session["archived"]}}
+                if session["provider"] == "codex":
+                    event["native_session_id"] = session.get("thread_id", session["session_id"])
+                    if session.get("compression") == "zstd":
+                        event["provenance"].update(compression="zstd", byte_space="decompressed")
+                    if lineage:
+                        event["codex_lineage"] = lineage
+                    ordinal = row.get("ordinal")
+                    if type(ordinal) is int and ordinal >= 0:
+                        event["provenance"]["ordinal"] = ordinal
+                out.write(json.dumps(event, ensure_ascii=False) + "\n")
+                counts[kind] += 1
+            if limit_reached:
+                break
         if limit_reached:
             break
     return {"counts": dict(counts), "events": sum(counts.values()), "selected_transcripts": len(sessions),
@@ -373,9 +487,10 @@ def main():
             "  session-reader list --output ./inventory.json\n"
             "  session-reader read --session SESSION_ID --output ./events.jsonl\n"
             "  session-reader read --since 2026-11-09T00:00:00+08:00 --until 2026-11-16T00:00:00+08:00 --output ./events.jsonl\n\n"
+            "Codex .jsonl.zst reads require Python 3.14+ with compression.zstd.\n\n"
             "exit codes:\n"
             "  0  success (or list completed)\n"
-            "  1  invalid path, I/O error, or refusal to overwrite existing output\n"
+            "  1  I/O error, unavailable or damaged Zstandard input, or existing output\n"
             "  2  read completed with 0 matching events"
         ),
     )
@@ -455,7 +570,10 @@ def main():
                        "issues": inventory["issues"], "multica": inventory["sources"]["multica"]}
         else:
             summary = extract(inventory, args, out)
+        out.flush()
         print(json.dumps(summary, ensure_ascii=False), file=sys.stderr)
+        if args.command == "read" and has_read_error(summary["issues"]):
+            return 1
         return 0 if args.command == "list" or summary["events"] else 2
     except (OSError, ValueError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)

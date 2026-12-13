@@ -2,9 +2,9 @@
 
 [![skills.sh](https://skills.sh/b/Ferryyer/session-reader?style=flat-square)](https://skills.sh/Ferryyer/session-reader)
 
-Export one local **Codex** or **Claude Code** conversation as Markdown and JSONL, with a link back to each source line. Also supports Paseo agent IDs. Python 3.9+ with no runtime dependencies.
+Export one local **Codex** or **Claude Code** conversation as Markdown and JSONL, with a link back to each source line. Also supports Paseo agent IDs. Python 3.9+ with no third-party dependencies. Reading compressed Codex logs requires Python 3.14+ with `compression.zstd`.
 
-用一条命令导出指定的 Codex、Claude Code 会话或 Paseo 关联记录，生成 Markdown 和 JSONL。保留原文行号与字节位置，只读源文件。
+用一条命令导出指定的 Codex、Claude Code 会话或 Paseo 关联记录，生成 Markdown 和 JSONL。保留原文行号与字节位置，只读源文件。读取 Codex 压缩日志需要带 `compression.zstd` 的 Python 3.14 或更新版本。
 
 ### Export a conversation / 导出一个会话
 
@@ -68,7 +68,7 @@ if needed. Verify the downloaded file against the same release's `SHA256SUMS` fi
 安装前请用同一版本附带的 `SHA256SUMS` 核对摘要。安装 wheel 无需下载运行时依赖。
 
 ```sh
-python3 -m pip install --no-index --no-deps ./session_reader-0.2.0-py3-none-any.whl
+python3 -m pip install --no-index --no-deps ./session_reader-0.3.0-py3-none-any.whl
 ```
 
 This registers four CLI commands:
@@ -132,6 +132,16 @@ session-reader read --rollout ROLLOUT_ID --output ./one-version.jsonl
 - A version may refer to earlier history stored elsewhere. `history_prefix_not_included` means the export covers only locally selected records. The reader never follows parent, fork or history references automatically. A conflicting UUID in the first session header produces `thread_id_mismatch` and skips that file's events.
 - 回退前后的 Codex 记录可能共用同一 `thread_id`。按线程 ID 或关联到线程的 Paseo 别名选择时，可能导出已回退的内容。只想导出指定版本时，请从列表复制 `rollout_id`，使用可重复的 `--rollout`。即使两个标识相同也应这样做。
 - 不自动追溯父会话或拼接历史。出现 `history_prefix_not_included` 表示该版本引用了另存的前段记录，当前文件只含部分历史。首条会话头与文件标识冲突时跳过该文件的事件并报告 `thread_id_mismatch`。
+
+### Compressed Codex logs / 压缩日志
+
+The same commands handle `.jsonl.zst` in Codex `sessions/` and `archived_sessions/`. The reader streams the selected files in memory and writes no decompressed copy beside them. When both formats share a path and basename, the plain `.jsonl` takes precedence.
+
+- On Python 3.9–3.13 or a build without [`compression.zstd`](https://docs.python.org/3/library/compression.zstd.html), the listing shows `zstd_unavailable`. Use Python 3.14+ with that standard library module to read those files. Ordinary JSONL works on all supported versions.
+- `snapshot_size_bytes` counts compressed bytes on disk. For compressed input, `provenance` includes `compression="zstd"` and `byte_space="decompressed"`. Line numbers and byte ranges refer to the decompressed stream. Markdown links to the archive and shows the decompressed line number.
+- **Check exit status and issues.** A source I/O error, missing decoder, damaged frame or compressed log record over 64 MiB after decompression (including the newline) makes `read` and `session-export` exit 1. Other selected files can still be read. Keep any partial results separate. Check stderr or `run-summary.json` before relying on the export. Use a fresh output path for a retry.
+- Codex 两个目录中的 `.jsonl.zst` 都可列出。同目录同名时优先读取普通 `.jsonl`。仅按需流式解压，不在源目录写入副本。快照大小取磁盘上的压缩字节数，行号和字节区间以解压后的内容为准。
+- 缺少解码模块、压缩帧截断或损坏、单行解压后超过 64 MiB（含换行）或源文件读失败时，读取和批量导出均返回 1。超长行按块跳过，后续正常记录仍可导出。请核查标准错误或 `run-summary.json`，保留部分结果并换新路径重试。
 
 ### Export all sessions (including unarchived & active)
 
@@ -206,7 +216,7 @@ Each line in `events.jsonl` is a JSON object (`schema_version: 1`):
 python3 -m unittest discover -s scripts -p 'test_*.py' -v
 ```
 
-All tests use isolated temporary directories and never read or write real `~/.codex`, `~/.claude`, or `~/.paseo` data.
+The real Zstandard decoding tests run on Python 3.14+ with `compression.zstd`. All tests use isolated temporary directories and never read or write real `~/.codex`, `~/.claude`, or `~/.paseo` data.
 
 ### Build release files / 构建发行包
 

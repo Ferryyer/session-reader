@@ -6,6 +6,7 @@
 
 - **Codex（`CODEX_HOME`，默认 `~/.codex`）**
   - 同时扫描 `sessions/`（活跃/未归档）与 `archived_sessions/` 下的 JSONL，并以 `?mode=ro` 只读查询 `state_*.sqlite` 补充会话标题。
+  - 支持 `.jsonl` 和 `.jsonl.zst`。同目录同名副本按[上游优先级](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/rollout/src/compression/path_metadata.rs)选用普通文件。压缩文件在发现清单中带 `compression="zstd"`。列举无需解压。实际读取需要 Python 3.14+ 的标准库 `compression.zstd`。
   - [标准文件名](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/rollout/src/rollout_file_name.rs) 的时间戳后通常只有一个 UUID，兼作线程和版本标识。回退产生的 `<thread_id>_<rollout_id>` 包含两个 UUID。其他名称沿用原有规则，取末尾 UUID 或文件名去掉扩展名。清单和索引都单列这两个字段。SQLite 标题按稳定线程 ID 查询。
   - `--session` 可匹配任一标识，按线程 ID 会命中该线程的所有版本。原始版本 ID 与线程 ID 相同时，使用 `--rollout` 精确限定版本。相同版本的归档副本与活跃副本归在同一组，不跨版本去重。
   - 仅在读取选中的文件时检查首行 `session_meta`。若 `payload.id` 与从文件名识别的线程 UUID 不同，跳过该文件的事件并报告 `thread_id_mismatch`。不自动读取父会话。历史前段另存时报告 `history_prefix_not_included`。
@@ -40,6 +41,19 @@
 | `provenance` | 精确溯源信息：`path`、`line`、`byte_start`、`byte_end`、`snapshot_size_bytes`、`record_id`、`block_index`、`archived` |
 
 Codex 事件的 `provenance.ordinal` 保留有效的原生记录序号。[上游协议](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/protocol.rs) 中的 `history_base.thread_id` 指向另存前段的物理版本，导出为 `history_base.rollout_id`，并保留 `end_ordinal_exclusive` 和 `end_byte_offset`。两处边界均以所引用的版本为准，不能当作当前文件的行号或偏移量。
+
+### 压缩源的字节与异常
+
+`size_bytes`、`snapshot_sizes` 和 `snapshot_size_bytes` 都以磁盘上的源文件为准。解压后的记录具有 `provenance.compression="zstd"` 和 `provenance.byte_space="decompressed"`。应在解压流中查找第 `line` 行（从 1 计数）或取字节区间 `[byte_start, byte_end)`（从 0 计数，含行尾）。不应直接按该偏移量切割压缩文件。
+
+| 读取问题 | 导出范围 |
+| --- | --- |
+| `zstd_unavailable` | 运行时缺少标准库解压模块，仅有清单 |
+| `zstd_truncated` / `zstd_invalid` | 压缩帧未完成或格式错误，已输出的事件仍保留 |
+| `zstd_record_too_large` | 单行解压后超过 64 MiB（含换行），跳过整行并继续读取 |
+| `read_failed` | 源文件读取失败，含快照后文件缩短 |
+
+读取中遇到上述问题时，`read` 和 `session-export` 保留错误记录，并在处理完其余选中输入后返回 1。输出写入失败会立即中止，可能没有完整清单。
 
 ### 边界保证
 - **快照边界**：按发现文件时的字节长度截断读取；正在追加的尾行若未闭合则延后并报告 `incomplete_tail`，损坏 JSON 行记录警告而不中断整批导出。
